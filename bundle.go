@@ -1,0 +1,121 @@
+package tszarr
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
+	"github.com/pennsieve/timeseries-zarr-go/store"
+)
+
+const (
+	// DefaultCacheBytes is the byte budget of the decoded chunk cache
+	// when Options does not set one.
+	DefaultCacheBytes = zarr.DefaultChunkCacheBytes
+
+	// DefaultMaxConcurrentReads is the number of shard fetches that run
+	// at once when Options does not set a limit.
+	DefaultMaxConcurrentReads = zarr.DefaultMaxConcurrentReads
+)
+
+// Options configures Open. A nil *Options selects every default.
+type Options struct {
+	// CacheBytes is the byte budget of the cache of decoded chunks. A
+	// value of 0 selects DefaultCacheBytes. A negative value turns the
+	// cache off.
+	CacheBytes int64
+
+	// MaxConcurrentReads limits the shard fetches that run at once. A
+	// value below 1 selects DefaultMaxConcurrentReads.
+	MaxConcurrentReads int
+}
+
+// Bundle is an open TS-Zarr bundle. A Bundle is safe for concurrent use.
+// The channels that it returns are shared, and their exported fields are
+// read-only: a caller must not change them.
+type Bundle struct {
+	version  string
+	channels []Channel
+	byIndex  map[int]Channel
+}
+
+// Open opens the bundle that the store holds. It reads the root zarr.json
+// and no other object. A store error, such as store.ErrForbidden, matches
+// with errors.Is.
+func Open(ctx context.Context, s store.Store, opts *Options) (*Bundle,
+	error) {
+	var o Options
+	if opts != nil {
+		o = *opts
+	}
+	switch {
+	case o.CacheBytes == 0:
+		o.CacheBytes = DefaultCacheBytes
+	case o.CacheBytes < 0:
+		o.CacheBytes = 0
+	}
+	reader := zarr.NewReader(s, &zarr.ReaderOptions{
+		MaxConcurrentReads: o.MaxConcurrentReads,
+		ChunkCacheBytes:    o.CacheBytes,
+	})
+
+	data, err := s.Get(ctx, "zarr.json")
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("%w: zarr.json: %w", ErrNotBundle, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tszarr: read zarr.json: %w", err)
+	}
+	cat, err := parseCatalog(data, reader)
+	if err != nil {
+		return nil, err
+	}
+	b := &Bundle{
+		version:  cat.version,
+		channels: cat.channels,
+		byIndex:  make(map[int]Channel, len(cat.channels)),
+	}
+	for _, c := range cat.channels {
+		b.byIndex[c.Info().Index] = c
+	}
+	return b, nil
+}
+
+// Version returns the version string of the bundle, such as "1.0".
+func (b *Bundle) Version() string { return b.version }
+
+// Channels returns the channels in index order. A channel whose kind this
+// package does not know is absent.
+func (b *Bundle) Channels() []Channel {
+	return append([]Channel(nil), b.channels...)
+}
+
+// Continuous returns the continuous channels in index order.
+func (b *Bundle) Continuous() []*ContinuousChannel {
+	var out []*ContinuousChannel
+	for _, c := range b.channels {
+		if c, ok := c.(*ContinuousChannel); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Events returns the event channels in index order.
+func (b *Bundle) Events() []*EventChannel {
+	var out []*EventChannel
+	for _, c := range b.channels {
+		if c, ok := c.(*EventChannel); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Channel returns the channel with the index. It reports false when the
+// bundle has no such channel or the channel has an unknown kind.
+func (b *Bundle) Channel(index int) (Channel, bool) {
+	c, ok := b.byIndex[index]
+	return c, ok
+}
