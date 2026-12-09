@@ -804,6 +804,9 @@ of the caller. They hold at most that many pieces plus the one the caller has.
 Call a read from any goroutine. Stop a loop with `break` or cancel the context,
 and the read returns after the fetches in progress end.
 
+When `Options.CacheBytes` is 0 or less, a read decodes the chunks of one shard
+on up to `GOMAXPROCS` goroutines.
+
 ## Limits on untrusted bundles
 
 The reader checks the sizes that a bundle declares before it allocates

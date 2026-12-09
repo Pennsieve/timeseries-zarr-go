@@ -2,8 +2,11 @@ package zarr
 
 import (
 	"context"
+	"errors"
 	"math"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pennsieve/timeseries-zarr-go/store"
@@ -183,4 +186,54 @@ func TestReadRowsMatchesSourceOnThePortablePath(t *testing.T) {
 		checkWindows(t, l, func(r, c int64) int64 { return -r*977 - c },
 			stops, stops)
 	})
+}
+
+// withProcs sets GOMAXPROCS for a test, so that a shard with many chunks
+// decodes on several goroutines.
+func withProcs(t *testing.T, n int) {
+	t.Helper()
+	previous := runtime.GOMAXPROCS(n)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+}
+
+func TestReadRowsDecodesAShardOfManyChunksInParallel(t *testing.T) {
+	withProcs(t, 4)
+	// Two shards of 50 chunks of 4 rows. Every window is large enough for
+	// several workers, and the edges cut chunks.
+	starts := []int64{0, 1, 3, 4, 95, 200}
+	stops := []int64{60, 199, 200, 201, 397, 400}
+	t.Run("zstd", func(t *testing.T) {
+		l := layout{rows: 400, chunkRows: 4, perShard: 50, zstd: true}
+		checkWindows(t, l, floatValue, starts, stops)
+	})
+	t.Run("plain with missing chunks", func(t *testing.T) {
+		l := layout{rows: 400, width: 2, chunkRows: 4, perShard: 50,
+			missingChunk: func(c int64) bool { return c%7 == 3 }}
+		checkWindows(t, l, floatValue, starts, stops)
+	})
+}
+
+func TestReadRowsReportsTheLowestCorruptChunkOfAParallelRead(t *testing.T) {
+	withProcs(t, 4)
+	l := layout{rows: 200, chunkRows: 4, perShard: 50, zstd: true}
+	meta, s := buildArray(t, l, floatValue)
+	key := objectName(meta, 0)
+	object := s.objects[key]
+	table := slotBytes*50 + checksumBytes
+	index, err := ParseShardIndex(object[len(object)-table:], 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, slot := range []int{40, 9, 25} {
+		offset, _, _ := index.Entry(slot)
+		for i := range 4 {
+			object[offset+int64(i)] ^= 0xff
+		}
+	}
+	arr := newTestReader(s, 2).Array("arr", meta)
+	err = ReadRows(context.Background(), arr, 0, 200, make([]float32, 200))
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(),
+		"chunk 9:") {
+		t.Fatalf("error = %v, want ErrInvalid for chunk 9", err)
+	}
 }

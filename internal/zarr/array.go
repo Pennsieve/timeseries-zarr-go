@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -220,31 +221,97 @@ func readShardDirect[T Element](ctx context.Context, a *Array, shard int64,
 	if err != nil {
 		return err
 	}
-	base := shard * m.ChunkShape[0]
-	chunkRows := m.ChunkRows()
+	d := directDecoder[T]{
+		array: a, shard: shard, first: first, lo: lo, hi: hi, start: start,
+		dst: dst, stored: stored,
+		chunkRows: m.ChunkRows(),
+		fill:      fillValue[T](m.FillBits),
+	}
+	workers := 1
+	if len(stored) >= 2*minChunksPerWorker {
+		workers = min(runtime.GOMAXPROCS(0), len(stored)/minChunksPerWorker)
+	}
+	if workers <= 1 {
+		for k := range stored {
+			if err := d.decode(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return d.decodeParallel(workers)
+}
+
+// minChunksPerWorker is the fewest chunks that readShardDirect gives to a
+// goroutine.
+const minChunksPerWorker = 8
+
+// directDecoder decodes the chunks of one shard into the rows of dst.
+type directDecoder[T Element] struct {
+	array         *Array
+	shard         int64
+	first         int // slot of stored[0]
+	lo, hi, start int64
+	dst           []T
+	stored        [][]byte
+	chunkRows     int64
+	fill          T
+}
+
+// decode decodes the chunk of stored[k].
+func (d *directDecoder[T]) decode(k int) error {
+	m := d.array.meta
+	data := d.stored[k]
 	width := m.RowWidth()
-	fill := fillValue[T](m.FillBits)
-	rowBytes := width * int64(m.DType.Size())
-	for k, data := range stored {
-		from := base + int64(first+k)*chunkRows
-		rowLo, rowHi := max(lo, from), min(hi, from+chunkRows)
-		out := dst[(rowLo-start)*width : (rowHi-start)*width]
-		switch {
-		case data == nil:
-			for i := range out {
-				out[i] = fill
+	from := d.shard*m.ChunkShape[0] + int64(d.first+k)*d.chunkRows
+	rowLo, rowHi := max(d.lo, from), min(d.hi, from+d.chunkRows)
+	out := d.dst[(rowLo-d.start)*width : (rowHi-d.start)*width]
+	switch {
+	case data == nil:
+		for i := range out {
+			out[i] = d.fill
+		}
+	case rowLo == from && rowHi == from+d.chunkRows:
+		if err := m.decodeChunkInto(elementBytes(out), data); err != nil {
+			return d.array.chunkError(d.shard, d.first+k, err)
+		}
+	default:
+		chunk, err := m.DecodeChunk(data)
+		if err != nil {
+			return d.array.chunkError(d.shard, d.first+k, err)
+		}
+		rowBytes := width * int64(m.DType.Size())
+		skip, upTo := (rowLo-from)*rowBytes, (rowHi-from)*rowBytes
+		decodeElements(out, chunk[skip:upTo])
+	}
+	return nil
+}
+
+// decodeParallel decodes every chunk with the given number of goroutines,
+// each on a contiguous range of chunks. It returns the error of the lowest
+// chunk that failed.
+func (d *directDecoder[T]) decodeParallel(workers int) error {
+	// The copy keeps d on the stack of the caller, which the serial path
+	// uses.
+	shared := *d
+	n := len(shared.stored)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := w * n / workers; k < (w+1)*n/workers; k++ {
+				if errs[w] = shared.decode(k); errs[w] != nil {
+					return
+				}
 			}
-		case rowLo == from && rowHi == from+chunkRows:
-			if err := m.decodeChunkInto(elementBytes(out), data); err != nil {
-				return a.chunkError(shard, first+k, err)
-			}
-		default:
-			chunk, err := m.DecodeChunk(data)
-			if err != nil {
-				return a.chunkError(shard, first+k, err)
-			}
-			skip, upTo := (rowLo-from)*rowBytes, (rowHi-from)*rowBytes
-			decodeElements(out, chunk[skip:upTo])
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 	return nil
