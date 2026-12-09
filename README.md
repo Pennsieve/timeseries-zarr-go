@@ -112,6 +112,12 @@ caching, concurrency, limits on untrusted bundles, and errors.
     make test       # go test ./...
     make bench      # benchmarks
     make fixtures   # rebuild testdata; see testdata/README.md
+    make bench-data # write the large benchmark bundle to .bench/
+
+`make bench` runs the benchmarks on `testdata/sample.zarr`. Set
+`TSZARR_BENCH_BUNDLE` to the path of `.bench/large.zarr` to add the
+large-bundle benchmarks, which skip without it. `make bench-data` takes the
+same `PYTHON` setting as `make fixtures`.
 
 ## License
 

@@ -29,8 +29,11 @@ ascii:
 	@out="$$($(TEXT_FILES) | LC_ALL=C xargs grep -n '[^$(TAB) -~]')"; \
 	if [ -n "$$out" ]; then echo "non-ASCII:"; echo "$$out"; exit 1; fi
 
+# TSZARR_BENCH_BUNDLE is the path of the large bundle that bench-data
+# writes. Without it, the benchmarks that need that bundle skip.
 bench:
-	go test -run '^$$' -bench . -benchmem ./...
+	TSZARR_BENCH_BUNDLE='$(TSZARR_BENCH_BUNDLE)' \
+		go test -timeout=60m -run '^$$' -bench . -benchmem ./...
 
 fixtures:
 	$(PYTHON) scripts/sync-fixtures.py
