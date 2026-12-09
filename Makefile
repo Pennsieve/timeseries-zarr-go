@@ -4,7 +4,8 @@ TAB := $(shell printf '\t')
 TEXT_FILES = git ls-files --cached --others --exclude-standard \
 	-- '*.go' '*.md' '*.py' '*.yml' '*.txt' Makefile ':!:testdata'
 
-.PHONY: check fmt vet staticcheck test race ascii bench fixtures
+.PHONY: check fmt vet staticcheck test race ascii bench bench-data \
+	fixtures
 
 check: fmt vet staticcheck race ascii
 
@@ -33,3 +34,6 @@ bench:
 
 fixtures:
 	$(PYTHON) scripts/sync-fixtures.py
+
+bench-data:
+	$(PYTHON) scripts/build-bench-bundle.py
