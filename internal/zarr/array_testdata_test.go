@@ -257,14 +257,17 @@ func TestReadRowsAgreesAcrossSplitReadsOfTheSample(t *testing.T) {
 		}
 	}
 	counting := testutil.NewCountingStore(store.NewFileStore(dir))
-	arr := openTestdataArray(t, NewReader(counting, nil), "3/raw")
-	counting.Reset()
-	readAll[float32](t, arr)
+	cold := func() *Array {
+		reader := NewReader(counting, &ReaderOptions{})
+		arr := openTestdataArray(t, reader, "3/raw")
+		counting.Reset()
+		return arr
+	}
+	readAll[float32](t, cold())
 	if got := counting.Requests(); len(got) != 1 || got[0].Method != "Get" {
 		t.Errorf("a read of every slot sent %v, want one Get", got)
 	}
-	counting.Reset()
-	if err := ReadRows(context.Background(), arr, 0, 100,
+	if err := ReadRows(context.Background(), cold(), 0, 100,
 		make([]float32, 100)); err != nil {
 		t.Fatal(err)
 	}

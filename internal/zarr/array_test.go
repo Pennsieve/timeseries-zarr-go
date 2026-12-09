@@ -11,6 +11,8 @@ import (
 
 func floatValue(row, col int64) float32 { return float32(row*100+col) + 0.5 }
 
+// newTestReader returns a Reader with no decoded chunk cache, so each read
+// fetches the chunks it needs.
 func newTestReader(s store.Store, limit int) *Reader {
 	return NewReader(s, &ReaderOptions{MaxConcurrentReads: limit})
 }

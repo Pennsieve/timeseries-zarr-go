@@ -23,18 +23,48 @@ type ReaderOptions struct {
 	// every array of the Reader. A value below 1 selects
 	// DefaultMaxConcurrentReads.
 	MaxConcurrentReads int
+
+	// ChunkCacheBytes is the byte budget of the cache of decoded chunks.
+	// A value of 0 or less turns the cache off.
+	ChunkCacheBytes int64
 }
+
+type (
+	indexKey struct {
+		path  string
+		shard int64
+	}
+	chunkKey struct {
+		path  string
+		chunk int64
+	}
+	loadKey struct {
+		path       string
+		shard      int64
+		first, end int
+	}
+)
 
 // Reader reads arrays from one store. The arrays of a Reader share its
-// concurrency limit. A Reader is safe for concurrent use.
+// concurrency limit and its caches, which key an array by its node path. A
+// Reader is safe for concurrent use.
+//
+// The cache of shard indexes and the cache of decoded chunks never expire,
+// so a Reader suits a store whose objects do not change. A load that fails
+// is not cached. Concurrent loads of the same shard bytes share one fetch.
 type Reader struct {
-	store store.Store
-	slots chan struct{}
+	store      store.Store
+	slots      chan struct{}
+	indexes    *lru[indexKey, *ShardIndex]
+	chunks     *lru[chunkKey, []byte]
+	indexLoads flight[indexKey, *ShardIndex]
+	chunkLoads flight[loadKey, [][]byte]
 }
 
-// NewReader returns a Reader over s. A nil opts selects the defaults.
+// NewReader returns a Reader over s. A nil opts selects
+// DefaultMaxConcurrentReads and DefaultChunkCacheBytes.
 func NewReader(s store.Store, opts *ReaderOptions) *Reader {
-	var o ReaderOptions
+	o := ReaderOptions{ChunkCacheBytes: DefaultChunkCacheBytes}
 	if opts != nil {
 		o = *opts
 	}
@@ -42,8 +72,10 @@ func NewReader(s store.Store, opts *ReaderOptions) *Reader {
 		o.MaxConcurrentReads = DefaultMaxConcurrentReads
 	}
 	return &Reader{
-		store: s,
-		slots: make(chan struct{}, o.MaxConcurrentReads),
+		store:   s,
+		slots:   make(chan struct{}, o.MaxConcurrentReads),
+		indexes: newLRU[indexKey, *ShardIndex](ShardIndexCacheBytes),
+		chunks:  newLRU[chunkKey, []byte](o.ChunkCacheBytes),
 	}
 }
 
@@ -190,76 +222,87 @@ func (a *Array) objectKey(n int64) string {
 }
 
 // loadChunks returns the decoded chunks in slots [first, end) of a shard.
-// A chunk that the store does not hold is nil.
+// A chunk that the store does not hold is nil. The caller must not change
+// the chunks.
 func (a *Array) loadChunks(ctx context.Context, shard int64, first,
 	end int) ([][]byte, error) {
+	if out, ok := a.cachedChunks(shard, first, end); ok {
+		return out, nil
+	}
+	key := loadKey{a.path, shard, first, end}
+	return a.reader.chunkLoads.do(ctx, key, func() ([][]byte, error) {
+		return a.fetchChunks(ctx, shard, first, end)
+	})
+}
+
+func (a *Array) chunkKey(shard int64, slot int) chunkKey {
+	return chunkKey{a.path, shard*a.meta.SlotsPerShard() + int64(slot)}
+}
+
+// cachedChunks returns the chunks of the slots from the cache. It reports
+// false unless the cache holds every one of them.
+func (a *Array) cachedChunks(shard int64, first, end int) ([][]byte, bool) {
 	out := make([][]byte, end-first)
-	if err := a.reader.acquire(ctx); err != nil {
+	for slot := first; slot < end; slot++ {
+		chunk, ok := a.reader.chunks.get(a.chunkKey(shard, slot))
+		if !ok {
+			return nil, false
+		}
+		out[slot-first] = chunk
+	}
+	return out, true
+}
+
+// fetchChunks loads the chunks in slots [first, end) that the chunk cache
+// lacks, and caches them.
+func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
+	end int) ([][]byte, error) {
+	r := a.reader
+	if err := r.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer a.reader.release()
+	defer r.release()
+
+	out := make([][]byte, end-first)
+	var need []int
+	for slot := first; slot < end; slot++ {
+		if chunk, ok := r.chunks.get(a.chunkKey(shard, slot)); ok {
+			out[slot-first] = chunk
+		} else {
+			need = append(need, slot)
+		}
+	}
+	if len(need) == 0 {
+		return out, nil
+	}
 
 	key := a.objectKey(shard)
 	m := a.meta
 	if !m.Sharded {
-		data, err := a.reader.store.Get(ctx, key)
+		data, err := r.store.Get(ctx, key)
 		if errors.Is(err, store.ErrNotFound) {
 			return out, nil
 		}
 		if err != nil {
 			return nil, fmt.Errorf("zarr: read chunk %q: %w", key, err)
 		}
-		out[0], err = m.DecodeChunk(data)
+		chunk, err := m.DecodeChunk(data)
 		if err != nil {
 			return nil, fmt.Errorf("%q: %w", key, err)
 		}
+		r.chunks.put(a.chunkKey(shard, 0), chunk, int64(len(chunk)))
+		out[0] = chunk
 		return out, nil
 	}
 
-	slots := int(m.SlotsPerShard())
-	var index *ShardIndex
-	var data []byte
-	var dataOffset int64
-	if first == 0 && end == slots {
-		whole, err := a.reader.store.Get(ctx, key)
-		if errors.Is(err, store.ErrNotFound) {
-			return out, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("zarr: read shard %q: %w", key, err)
-		}
-		index, err = indexFromObject(whole, slots)
-		if err != nil {
-			return nil, fmt.Errorf("%q: %w", key, err)
-		}
-		data = whole
-	} else {
-		var err error
-		index, err = FetchShardIndex(ctx, a.reader.store, key, slots)
-		if errors.Is(err, store.ErrNotFound) {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		start, stop, ok := index.Span(first, end)
-		if !ok {
-			return out, nil
-		}
-		data, err = a.reader.store.GetRange(ctx, key, start, stop-start)
-		if errors.Is(err, store.ErrNotFound) {
-			return out, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("zarr: read shard %q: %w", key, err)
-		}
-		if int64(len(data)) != stop-start {
-			return nil, invalidf("%q: range of %d bytes returned %d bytes",
-				key, stop-start, len(data))
-		}
-		dataOffset = start
+	index, data, dataOffset, err := a.fetchShardBytes(ctx, key, shard, need)
+	if err != nil {
+		return nil, err
 	}
-	for slot := first; slot < end; slot++ {
+	if index == nil {
+		return out, nil
+	}
+	for _, slot := range need {
 		offset, length, ok := index.Entry(slot)
 		if !ok {
 			continue
@@ -274,9 +317,94 @@ func (a *Array) loadChunks(ctx context.Context, shard int64, first,
 		if err != nil {
 			return nil, fmt.Errorf("%q chunk %d: %w", key, slot, err)
 		}
+		r.chunks.put(a.chunkKey(shard, slot), chunk, int64(len(chunk)))
 		out[slot-first] = chunk
 	}
 	return out, nil
+}
+
+// fetchShardBytes returns the index of a shard and the bytes of the shard
+// object that hold the chunks in the needed slots, with the offset of the
+// first byte. When the index is not cached and every slot is needed, it
+// reads the whole object. Otherwise it reads the index, if it is not
+// cached, and one range from the lowest offset to the highest end of the
+// present chunks, or no range when none is present. It returns a nil index
+// when the shard object is absent.
+func (a *Array) fetchShardBytes(ctx context.Context, key string, shard int64,
+	need []int) (index *ShardIndex, data []byte, offset int64, err error) {
+	r := a.reader
+	slots := int(a.meta.SlotsPerShard())
+	ikey := indexKey{a.path, shard}
+	index, cached := r.indexes.get(ikey)
+	if !cached && len(need) == slots {
+		whole, err := r.store.Get(ctx, key)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, 0, nil
+		}
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("zarr: read shard %q: %w", key,
+				err)
+		}
+		index, err = indexFromObject(whole, slots)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("%q: %w", key, err)
+		}
+		r.indexes.put(ikey, index, index.Bytes())
+		return index, whole, 0, nil
+	}
+	if !cached {
+		index, err = r.indexLoads.do(ctx, ikey, func() (*ShardIndex, error) {
+			if index, ok := r.indexes.get(ikey); ok {
+				return index, nil
+			}
+			index, err := FetchShardIndex(ctx, r.store, key, slots)
+			if err != nil {
+				return nil, err
+			}
+			r.indexes.put(ikey, index, index.Bytes())
+			return index, nil
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, 0, nil
+		}
+		if err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	start, end, ok := spanOf(index, need)
+	if !ok {
+		return index, nil, 0, nil
+	}
+	data, err = r.store.GetRange(ctx, key, start, end-start)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, 0, nil
+	}
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("zarr: read shard %q: %w", key, err)
+	}
+	if int64(len(data)) != end-start {
+		return nil, nil, 0, invalidf("%q: range of %d bytes returned %d "+
+			"bytes", key, end-start, len(data))
+	}
+	return index, data, start, nil
+}
+
+// spanOf returns the smallest byte range that holds the present chunks of
+// the slots.
+func spanOf(index *ShardIndex, slots []int) (start, end int64, ok bool) {
+	for _, slot := range slots {
+		offset, length, present := index.Entry(slot)
+		if !present {
+			continue
+		}
+		if !ok {
+			start, end, ok = offset, offset+length, true
+			continue
+		}
+		start = min(start, offset)
+		end = max(end, offset+length)
+	}
+	return start, end, ok
 }
 
 // indexFromObject parses the index at the end of a whole shard object.
