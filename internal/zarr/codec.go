@@ -31,35 +31,56 @@ var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
 // from its stored bytes. The result holds exactly ChunkBytes bytes and does
 // not alias data.
 func (m *ArrayMetadata) DecodeChunk(data []byte) ([]byte, error) {
-	want := m.ChunkBytes()
 	if !m.Zstd {
-		if int64(len(data)) != want {
+		if want := m.ChunkBytes(); int64(len(data)) != want {
 			return nil, invalidf("chunk has %d bytes, expected %d",
 				len(data), want)
 		}
 		return append([]byte(nil), data...), nil
 	}
+	out := make([]byte, m.ChunkBytes())
+	if err := m.decodeChunkInto(out, data); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// decodeChunkInto decodes the stored bytes of one inner chunk into dst,
+// which must hold exactly ChunkBytes bytes. It does not write outside dst.
+func (m *ArrayMetadata) decodeChunkInto(dst, data []byte) error {
+	want := int64(len(dst))
+	if !m.Zstd {
+		if int64(len(data)) != want {
+			return invalidf("chunk has %d bytes, expected %d", len(data),
+				want)
+		}
+		copy(dst, data)
+		return nil
+	}
 	var header zstd.Header
 	if err := header.Decode(data); err != nil {
-		return nil, invalidf("chunk is not a zstd frame: %v", err)
+		return invalidf("chunk is not a zstd frame: %v", err)
 	}
 	if header.HasFCS && header.FrameContentSize != uint64(want) {
-		return nil, invalidf("chunk decodes to %d bytes, expected %d",
+		return invalidf("chunk decodes to %d bytes, expected %d",
 			header.FrameContentSize, want)
 	}
 	decoder, err := zstdDecoder()
 	if err != nil {
-		return nil, invalidf("zstd decoder: %v", err)
+		return invalidf("zstd decoder: %v", err)
 	}
-	decoded, err := decoder.DecodeAll(data, make([]byte, 0, want))
+	decoded, err := decoder.DecodeAll(data, dst[:0:len(dst)])
 	if err != nil {
-		return nil, invalidf("chunk does not decode as zstd: %v", err)
+		return invalidf("chunk does not decode as zstd: %v", err)
 	}
 	if int64(len(decoded)) != want {
-		return nil, invalidf("chunk decodes to %d bytes, expected %d",
+		return invalidf("chunk decodes to %d bytes, expected %d",
 			len(decoded), want)
 	}
-	return decoded, nil
+	if want > 0 && &decoded[0] != &dst[0] {
+		copy(dst, decoded)
+	}
+	return nil
 }
 
 // littleEndianHost reports whether the host stores multibyte integers in

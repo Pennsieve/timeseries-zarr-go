@@ -183,6 +183,9 @@ func readShard[T Element](ctx context.Context, a *Array, shard, start,
 	lo, hi := max(start, base), min(stop, base+m.ChunkShape[0])
 	first := int((lo - base) / chunkRows)
 	end := int((hi - base + chunkRows - 1) / chunkRows)
+	if a.reader.chunks.budget <= 0 && littleEndianHost {
+		return readShardDirect(ctx, a, shard, first, end, lo, hi, start, dst)
+	}
 	chunks, err := a.loadChunks(ctx, shard, first, end)
 	if err != nil {
 		return err
@@ -203,6 +206,57 @@ func readShard[T Element](ctx context.Context, a *Array, shard, start,
 		decodeElements(out, chunk[(rowLo-from)*rowBytes:(rowHi-from)*rowBytes])
 	}
 	return nil
+}
+
+// readShardDirect reads rows [lo, hi) of a shard, which lie in the slots
+// [first, end), into dst, which holds rows starting at start. It is
+// readShard for a Reader without a chunk cache. A chunk that the rows cover
+// whole decodes into dst, and any other chunk decodes into a buffer first.
+// The host must be little-endian.
+func readShardDirect[T Element](ctx context.Context, a *Array, shard int64,
+	first, end int, lo, hi, start int64, dst []T) error {
+	m := a.meta
+	stored, err := a.loadStored(ctx, shard, first, end)
+	if err != nil {
+		return err
+	}
+	base := shard * m.ChunkShape[0]
+	chunkRows := m.ChunkRows()
+	width := m.RowWidth()
+	fill := fillValue[T](m.FillBits)
+	rowBytes := width * int64(m.DType.Size())
+	for k, data := range stored {
+		from := base + int64(first+k)*chunkRows
+		rowLo, rowHi := max(lo, from), min(hi, from+chunkRows)
+		out := dst[(rowLo-start)*width : (rowHi-start)*width]
+		switch {
+		case data == nil:
+			for i := range out {
+				out[i] = fill
+			}
+		case rowLo == from && rowHi == from+chunkRows:
+			if err := m.decodeChunkInto(elementBytes(out), data); err != nil {
+				return a.chunkError(shard, first+k, err)
+			}
+		default:
+			chunk, err := m.DecodeChunk(data)
+			if err != nil {
+				return a.chunkError(shard, first+k, err)
+			}
+			skip, upTo := (rowLo-from)*rowBytes, (rowHi-from)*rowBytes
+			decodeElements(out, chunk[skip:upTo])
+		}
+	}
+	return nil
+}
+
+// chunkError adds the location of a chunk to the error of its decode.
+func (a *Array) chunkError(shard int64, slot int, err error) error {
+	key := a.objectKey(shard)
+	if !a.meta.Sharded {
+		return fmt.Errorf("%q: %w", key, err)
+	}
+	return fmt.Errorf("%q chunk %d: %w", key, slot, err)
 }
 
 // objectKey returns the store key of shard n, or of chunk n when the array
@@ -253,6 +307,26 @@ func (a *Array) cachedChunks(shard int64, first, end int) ([][]byte, bool) {
 	return out, true
 }
 
+// loadStored returns the stored bytes of the chunks in slots [first, end)
+// of a shard. A chunk that the store does not hold is nil. The caller must
+// not change the bytes.
+func (a *Array) loadStored(ctx context.Context, shard int64, first,
+	end int) ([][]byte, error) {
+	key := loadKey{a.path, shard, first, end}
+	return a.reader.chunkLoads.do(ctx, key, func() ([][]byte, error) {
+		r := a.reader
+		if err := r.acquire(ctx); err != nil {
+			return nil, err
+		}
+		defer r.release()
+		need := make([]int, end-first)
+		for i := range need {
+			need[i] = first + i
+		}
+		return a.fetchStored(ctx, shard, first, end, need)
+	})
+}
+
 // fetchChunks loads the chunks in slots [first, end) that the chunk cache
 // lacks, and caches them.
 func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
@@ -275,7 +349,34 @@ func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
 	if len(need) == 0 {
 		return out, nil
 	}
+	stored, err := a.fetchStored(ctx, shard, first, end, need)
+	if err != nil {
+		return nil, err
+	}
+	for _, slot := range need {
+		data := stored[slot-first]
+		if data == nil {
+			continue
+		}
+		chunk, err := a.meta.DecodeChunk(data)
+		if err != nil {
+			return nil, a.chunkError(shard, slot, err)
+		}
+		r.chunks.put(a.chunkKey(shard, slot), chunk, int64(len(chunk)))
+		out[slot-first] = chunk
+	}
+	return out, nil
+}
 
+// fetchStored reads the stored bytes of the chunks in the needed slots,
+// which lie in [first, end). The result has one entry for each slot in
+// [first, end). An entry is nil for a slot that is not needed and for a
+// chunk that the store does not hold. The entries of a sharded array alias
+// one buffer.
+func (a *Array) fetchStored(ctx context.Context, shard int64, first,
+	end int, need []int) ([][]byte, error) {
+	r := a.reader
+	out := make([][]byte, end-first)
 	key := a.objectKey(shard)
 	m := a.meta
 	if !m.Sharded {
@@ -286,12 +387,10 @@ func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
 		if err != nil {
 			return nil, fmt.Errorf("zarr: read chunk %q: %w", key, err)
 		}
-		chunk, err := m.DecodeChunk(data)
-		if err != nil {
-			return nil, fmt.Errorf("%q: %w", key, err)
+		if data == nil {
+			data = []byte{}
 		}
-		r.chunks.put(a.chunkKey(shard, 0), chunk, int64(len(chunk)))
-		out[0] = chunk
+		out[0] = data
 		return out, nil
 	}
 
@@ -313,12 +412,7 @@ func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
 				"the fetched bytes are [%d, %d)", key, slot, offset,
 				offset+length, dataOffset, dataOffset+int64(len(data)))
 		}
-		chunk, err := m.DecodeChunk(data[from:to])
-		if err != nil {
-			return nil, fmt.Errorf("%q chunk %d: %w", key, slot, err)
-		}
-		r.chunks.put(a.chunkKey(shard, slot), chunk, int64(len(chunk)))
-		out[slot-first] = chunk
+		out[slot-first] = data[from:to:to]
 	}
 	return out, nil
 }

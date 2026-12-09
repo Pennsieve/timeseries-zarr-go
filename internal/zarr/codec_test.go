@@ -258,3 +258,38 @@ func TestDecodeElementsReadsLittleEndian(t *testing.T) {
 		})
 	})
 }
+
+func TestDecodeChunkIntoStaysInsideItsDestination(t *testing.T) {
+	payload := make([]byte, 64)
+	for i := range payload {
+		payload[i] = byte(i*7 + 1)
+	}
+	meta := chunkMetadata(Float32, 16, true)
+	stored := map[string][]byte{
+		"with content size":    compress(t, payload),
+		"without content size": streamCompress(t, payload),
+		"too long":             compress(t, append(payload, payload...)),
+	}
+	for name, data := range stored {
+		t.Run(name, func(t *testing.T) {
+			// The sentinel bytes before and after dst must survive.
+			buf := bytes.Repeat([]byte{0xaa}, 3*len(payload))
+			dst := buf[len(payload) : 2*len(payload)]
+			err := meta.decodeChunkInto(dst, data)
+			if name == "too long" {
+				if err == nil {
+					t.Error("accepted a frame longer than the chunk")
+				}
+			} else if err != nil || !bytes.Equal(dst, payload) {
+				t.Errorf("decode = %v, bytes equal %v", err,
+					bytes.Equal(dst, payload))
+			}
+			for i, b := range buf {
+				outside := i < len(payload) || i >= 2*len(payload)
+				if outside && b != 0xaa {
+					t.Fatalf("byte %d outside dst changed to %#x", i, b)
+				}
+			}
+		})
+	}
+}
