@@ -38,11 +38,32 @@ type Bundle struct {
 	version  string
 	channels []Channel
 	byIndex  map[int]Channel
+
+	recording *Recording
+}
+
+// fetched is the result of one Get call.
+type fetched struct {
+	data []byte
+	err  error
+}
+
+// openCatalog reads and parses the root zarr.json.
+func openCatalog(ctx context.Context, s store.Store,
+	reader *zarr.Reader) (*catalog, error) {
+	data, err := s.Get(ctx, "zarr.json")
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("%w: zarr.json: %w", ErrNotBundle, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tszarr: read zarr.json: %w", err)
+	}
+	return parseCatalog(data, reader)
 }
 
 // Open opens the bundle that the store holds. It reads the root zarr.json
-// and no other object. A store error, such as store.ErrForbidden, matches
-// with errors.Is.
+// and the optional recording.json, and no other object. A store error,
+// such as store.ErrForbidden, matches with errors.Is.
 func Open(ctx context.Context, s store.Store, opts *Options) (*Bundle,
 	error) {
 	var o Options
@@ -60,21 +81,37 @@ func Open(ctx context.Context, s store.Store, opts *Options) (*Bundle,
 		ChunkCacheBytes:    o.CacheBytes,
 	})
 
-	data, err := s.Get(ctx, "zarr.json")
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, fmt.Errorf("%w: zarr.json: %w", ErrNotBundle, err)
-	}
+	// recording.json is fetched while the root zarr.json is read and
+	// parsed. The goroutine ends before Open returns.
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	recording := make(chan fetched, 1)
+	go func() {
+		data, err := s.Get(fetchCtx, recordingKey)
+		recording <- fetched{data, err}
+	}()
+
+	cat, err := openCatalog(ctx, s, reader)
 	if err != nil {
-		return nil, fmt.Errorf("tszarr: read zarr.json: %w", err)
-	}
-	cat, err := parseCatalog(data, reader)
-	if err != nil {
+		cancel()
+		<-recording
 		return nil, err
 	}
+	var rec *Recording
+	switch got := <-recording; {
+	case errors.Is(got.err, store.ErrNotFound):
+	case got.err != nil:
+		return nil, fmt.Errorf("tszarr: read %s: %w", recordingKey, got.err)
+	default:
+		if rec, err = parseRecording(got.data); err != nil {
+			return nil, err
+		}
+	}
 	b := &Bundle{
-		version:  cat.version,
-		channels: cat.channels,
-		byIndex:  make(map[int]Channel, len(cat.channels)),
+		version:   cat.version,
+		channels:  cat.channels,
+		recording: rec,
+		byIndex:   make(map[int]Channel, len(cat.channels)),
 	}
 	for _, c := range cat.channels {
 		b.byIndex[c.Info().Index] = c
