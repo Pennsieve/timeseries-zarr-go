@@ -32,6 +32,7 @@ type ContinuousChannel struct {
 	nodes     *channelNodes
 	raw       *zarr.Array
 	runsArray *zarr.Array
+	levels    []Level
 	period    *big.Rat
 	runs      atomic.Pointer[runsState]
 }
@@ -76,6 +77,10 @@ func parseContinuous(index int, fields tszFields, nodes *channelNodes,
 	}
 	c.raw = env.reader.Array(nodes.nodePath("raw"), raw)
 	c.NumSamples = raw.Shape[0]
+	if c.levels, err = parseLevels(index, nodes, c.RateHz, c.NumSamples,
+		env); err != nil {
+		return nil, err
+	}
 
 	runs, err := nodes.array("runs")
 	if err != nil {

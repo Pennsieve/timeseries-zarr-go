@@ -353,6 +353,11 @@ func syntheticStore(t *testing.T, values []float32,
 		tsz["tsz"].(map[string]any)["rate_hz"] = 1000
 		raw := testutil.Node(t, doc, "0/raw")
 		raw["shape"] = []any{len(values)}
+		for name := range testutil.Metadata(t, doc) {
+			if strings.HasPrefix(name, "0/") && name != "0/raw" {
+				delete(testutil.Metadata(t, doc), name)
+			}
+		}
 		raw["chunk_grid"] = map[string]any{
 			"name": "regular",
 			"configuration": map[string]any{
@@ -766,4 +771,26 @@ func TestReadStopsWhenTheContextIsCanceled(t *testing.T) {
 			t.Errorf("errors = %v, want one context.DeadlineExceeded", errs)
 		}
 	})
+}
+
+func TestReadClampsMaxSamples(t *testing.T) {
+	s := syntheticStore(t, ramp(100), 1<<20)
+	for k := 1; k < 10; k++ {
+		s.Delete(fmt.Sprintf("0/raw/c/%d", k))
+	}
+	s.EditJSON(t, "zarr.json", func(doc map[string]any) {
+		testutil.Node(t, doc, "0/raw")["shape"] = []any{int64(1) << 62}
+	})
+	c := openSynthetic(t, s, &Options{MaxConcurrentReads: 1})
+	for p, err := range c.Read(context.Background(), 0, windowEnd,
+		&SampleReadOptions{MaxSamples: math.MaxInt}) {
+		if err != nil {
+			t.Fatalf("Read() error = %v", err)
+		}
+		if len(p.Values) != maxReadElements {
+			t.Errorf("first piece holds %d samples, want %d",
+				len(p.Values), maxReadElements)
+		}
+		break
+	}
 }

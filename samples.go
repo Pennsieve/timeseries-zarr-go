@@ -4,7 +4,6 @@ import (
 	"context"
 	"iter"
 	"sort"
-	"sync"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
 )
@@ -104,17 +103,12 @@ func (p *piecePlanner) next() (piece, bool) {
 	return cur, true
 }
 
-// pieceResult is the outcome of reading one piece.
-type pieceResult struct {
-	samples Samples
-	err     error
-}
-
 // SampleReadOptions configures ContinuousChannel.Read. A nil pointer
 // selects every default.
 type SampleReadOptions struct {
 	// MaxSamples is the most samples in one Samples. A value of 0 or
-	// less selects DefaultMaxSamples.
+	// less selects DefaultMaxSamples. A value above 67108864 (64 Mi) is
+	// the same as 67108864.
 	MaxSamples int
 }
 
@@ -155,6 +149,7 @@ func (c *ContinuousChannel) Read(ctx context.Context, startUs, endUs int64,
 		if limit <= 0 {
 			limit = DefaultMaxSamples
 		}
+		limit = min(limit, maxReadElements)
 		first, stop := c.rangeIn(rows, startUs, endUs)
 		planner := newPiecePlanner(rows, c.OffsetUs, c.NumSamples, first,
 			stop, limit)
@@ -166,69 +161,30 @@ func (c *ContinuousChannel) Read(ctx context.Context, startUs, endUs int64,
 // the caller and yields them in order.
 func (c *ContinuousChannel) readPieces(ctx context.Context,
 	planner *piecePlanner, yield func(Samples, error) bool) {
-	readCtx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() {
-		cancel()
-		workers.Wait()
-	}()
-
-	var pending []chan pieceResult
-	launch := func() {
+	next := func() (job[Samples], bool) {
 		p, ok := planner.next()
 		if !ok {
-			return
+			return nil, false
 		}
-		result := make(chan pieceResult, 1)
-		pending = append(pending, result)
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			result <- c.readPiece(readCtx, p)
-		}()
+		return func(ctx context.Context) (Samples, error) {
+			return c.readPiece(ctx, p)
+		}, true
 	}
-	for range max(c.env.readAhead, 1) {
-		launch()
-	}
-	for len(pending) > 0 {
-		if err := ctx.Err(); err != nil {
-			yield(Samples{}, err)
-			return
-		}
-		var got pieceResult
-		select {
-		case got = <-pending[0]:
-		case <-ctx.Done():
-			yield(Samples{}, ctx.Err())
-			return
-		}
-		pending = pending[1:]
-		if got.err != nil {
-			if err := ctx.Err(); err != nil {
-				got.err = err
-			}
-			yield(Samples{}, got.err)
-			return
-		}
-		launch()
-		if !yield(got.samples, nil) {
-			return
-		}
-	}
+	readOrdered(ctx, c.env.readAhead, next, yield)
 }
 
 // readPiece reads the samples of one piece.
 func (c *ContinuousChannel) readPiece(ctx context.Context,
-	p piece) pieceResult {
+	p piece) (Samples, error) {
 	values := make([]float32, p.stop-p.first)
 	if err := zarr.ReadRows(ctx, c.raw, p.first, p.stop, values); err != nil {
-		return pieceResult{err: nodeError(c.raw.Path(), err)}
+		return Samples{}, nodeError(c.raw.Path(), err)
 	}
-	return pieceResult{samples: Samples{
+	return Samples{
 		First:       p.first,
 		Values:      values,
 		RateHz:      c.RateHz,
 		OriginUs:    p.originUs,
 		OriginIndex: p.originIndex,
-	}}
+	}, nil
 }
