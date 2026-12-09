@@ -1,0 +1,87 @@
+package zarr
+
+import (
+	"encoding/binary"
+	"hash/crc32"
+	"math"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+// Element is the set of Go types an array can decode into.
+type Element interface {
+	float32 | int64 | uint32 | uint16 | uint8
+}
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+func crc32c(data []byte) uint32 { return crc32.Checksum(data, castagnoli) }
+
+// zstdDecoder is shared by every array. Its decoded size is capped at
+// MaxChunkBytes, so a frame cannot expand past the largest chunk.
+var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(0),
+		zstd.WithDecoderMaxMemory(MaxChunkBytes))
+})
+
+// DecodeChunk returns the little-endian element bytes of one inner chunk
+// from its stored bytes. The result holds exactly ChunkBytes bytes and does
+// not alias data.
+func (m *ArrayMetadata) DecodeChunk(data []byte) ([]byte, error) {
+	want := m.ChunkBytes()
+	if !m.Zstd {
+		if int64(len(data)) != want {
+			return nil, invalidf("chunk has %d bytes, expected %d",
+				len(data), want)
+		}
+		return append([]byte(nil), data...), nil
+	}
+	var header zstd.Header
+	if err := header.Decode(data); err != nil {
+		return nil, invalidf("chunk is not a zstd frame: %v", err)
+	}
+	if header.HasFCS && header.FrameContentSize != uint64(want) {
+		return nil, invalidf("chunk decodes to %d bytes, expected %d",
+			header.FrameContentSize, want)
+	}
+	decoder, err := zstdDecoder()
+	if err != nil {
+		return nil, invalidf("zstd decoder: %v", err)
+	}
+	decoded, err := decoder.DecodeAll(data, make([]byte, 0, want))
+	if err != nil {
+		return nil, invalidf("chunk does not decode as zstd: %v", err)
+	}
+	if int64(len(decoded)) != want {
+		return nil, invalidf("chunk decodes to %d bytes, expected %d",
+			len(decoded), want)
+	}
+	return decoded, nil
+}
+
+// decodeElements converts little-endian bytes into dst. The length of src
+// must be len(dst) times the element size.
+func decodeElements[T Element](dst []T, src []byte) {
+	switch d := any(dst).(type) {
+	case []float32:
+		for i := range d {
+			d[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[4*i:]))
+		}
+	case []int64:
+		for i := range d {
+			d[i] = int64(binary.LittleEndian.Uint64(src[8*i:]))
+		}
+	case []uint32:
+		for i := range d {
+			d[i] = binary.LittleEndian.Uint32(src[4*i:])
+		}
+	case []uint16:
+		for i := range d {
+			d[i] = binary.LittleEndian.Uint16(src[2*i:])
+		}
+	case []uint8:
+		copy(d, src)
+	}
+}
