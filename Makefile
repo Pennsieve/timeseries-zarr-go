@@ -1,0 +1,31 @@
+STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
+TAB := $(shell printf '\t')
+TEXT_FILES = git ls-files --cached --others --exclude-standard \
+	-- '*.go' '*.md' '*.py' '*.yml' '*.txt' Makefile ':!:testdata'
+
+.PHONY: check fmt vet staticcheck test race ascii bench
+
+check: fmt vet staticcheck race ascii
+
+fmt:
+	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then \
+		echo "gofmt needed:"; echo "$$out"; exit 1; fi
+
+vet:
+	go vet ./...
+
+staticcheck:
+	go run $(STATICCHECK) ./...
+
+test:
+	go test ./...
+
+race:
+	go test -race ./...
+
+ascii:
+	@out="$$($(TEXT_FILES) | LC_ALL=C xargs grep -n '[^$(TAB) -~]')"; \
+	if [ -n "$$out" ]; then echo "non-ASCII:"; echo "$$out"; exit 1; fi
+
+bench:
+	go test -run '^$$' -bench . -benchmem ./...
