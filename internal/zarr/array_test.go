@@ -237,3 +237,47 @@ func TestReadRowsReportsTheLowestCorruptChunkOfAParallelRead(t *testing.T) {
 		t.Fatalf("error = %v, want ErrInvalid for chunk 9", err)
 	}
 }
+
+func TestReadRowsDecodesAShardOfManyChunksIntoTheCache(t *testing.T) {
+	withProcs(t, 4)
+	l := layout{rows: 400, chunkRows: 4, perShard: 50, zstd: true}
+	meta, s := buildArray(t, l, floatValue)
+	reader := NewReader(s, &ReaderOptions{ChunkCacheBytes: 1 << 20})
+	arr := reader.Array("arr", meta)
+	want := expected(l, floatValue)
+	for _, window := range [][2]int64{{3, 397}, {0, 400}, {60, 190}} {
+		got := make([]float32, window[1]-window[0])
+		if err := ReadRows(context.Background(), arr, window[0], window[1],
+			got); err != nil {
+			t.Fatal(err)
+		}
+		if !sameElements(got, want[window[0]:window[1]]) {
+			t.Fatalf("ReadRows(%d, %d) differs from the source", window[0],
+				window[1])
+		}
+	}
+	if got := reader.chunks.len(); got != 100 {
+		t.Errorf("cache holds %d chunks, want 100", got)
+	}
+	// Corrupt chunks of a second array report the lowest one.
+	meta2, s2 := buildArray(t, l, floatValue)
+	object := s2.objects[objectName(meta2, 0)]
+	table := slotBytes*50 + checksumBytes
+	index, err := ParseShardIndex(object[len(object)-table:], 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, slot := range []int{44, 12} {
+		offset, _, _ := index.Entry(slot)
+		for i := range 4 {
+			object[offset+int64(i)] ^= 0xff
+		}
+	}
+	arr2 := NewReader(s2, &ReaderOptions{ChunkCacheBytes: 1 << 20}).Array(
+		"arr", meta2)
+	err = ReadRows(context.Background(), arr2, 0, 200, make([]float32, 200))
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(),
+		"chunk 12:") {
+		t.Fatalf("error = %v, want ErrInvalid for chunk 12", err)
+	}
+}

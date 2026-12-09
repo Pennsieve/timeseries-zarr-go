@@ -227,19 +227,15 @@ func readShardDirect[T Element](ctx context.Context, a *Array, shard int64,
 		chunkRows: m.ChunkRows(),
 		fill:      fillValue[T](m.FillBits),
 	}
-	workers := 1
-	if len(stored) >= 2*minChunksPerWorker {
-		workers = min(runtime.GOMAXPROCS(0), len(stored)/minChunksPerWorker)
+	if workers := workersFor(len(stored)); workers > 1 {
+		return d.decodeParallel(workers)
 	}
-	if workers <= 1 {
-		for k := range stored {
-			if err := d.decode(k); err != nil {
-				return err
-			}
+	for k := range stored {
+		if err := d.decode(k); err != nil {
+			return err
 		}
-		return nil
 	}
-	return d.decodeParallel(workers)
+	return nil
 }
 
 // minChunksPerWorker is the fewest chunks that readShardDirect gives to a
@@ -287,14 +283,27 @@ func (d *directDecoder[T]) decode(k int) error {
 	return nil
 }
 
-// decodeParallel decodes every chunk with the given number of goroutines,
-// each on a contiguous range of chunks. It returns the error of the lowest
-// chunk that failed.
+// decodeParallel decodes every chunk with the given number of goroutines.
 func (d *directDecoder[T]) decodeParallel(workers int) error {
 	// The copy keeps d on the stack of the caller, which the serial path
 	// uses.
 	shared := *d
-	n := len(shared.stored)
+	return forRanges(len(shared.stored), workers, shared.decode)
+}
+
+// workersFor returns the number of goroutines that decode n chunks. It is 1
+// when n is too small to split.
+func workersFor(n int) int {
+	if n < 2*minChunksPerWorker {
+		return 1
+	}
+	return min(runtime.GOMAXPROCS(0), n/minChunksPerWorker)
+}
+
+// forRanges runs fn for every index in [0, n) on the given number of
+// goroutines, each on a contiguous range. It returns the error of the
+// lowest index that failed.
+func forRanges(n, workers int, fn func(k int) error) error {
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
 	for w := range workers {
@@ -302,7 +311,7 @@ func (d *directDecoder[T]) decodeParallel(workers int) error {
 		go func() {
 			defer wg.Done()
 			for k := w * n / workers; k < (w+1)*n/workers; k++ {
-				if errs[w] = shared.decode(k); errs[w] != nil {
+				if errs[w] = fn(k); errs[w] != nil {
 					return
 				}
 			}
@@ -420,17 +429,30 @@ func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
 	if err != nil {
 		return nil, err
 	}
-	for _, slot := range need {
+	decode := func(i int) error {
+		slot := need[i]
 		data := stored[slot-first]
 		if data == nil {
-			continue
+			return nil
 		}
 		chunk, err := a.meta.DecodeChunk(data)
 		if err != nil {
-			return nil, a.chunkError(shard, slot, err)
+			return a.chunkError(shard, slot, err)
 		}
 		r.chunks.put(a.chunkKey(shard, slot), chunk, int64(len(chunk)))
 		out[slot-first] = chunk
+		return nil
+	}
+	if workers := workersFor(len(need)); workers > 1 {
+		if err := forRanges(len(need), workers, decode); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	for i := range need {
+		if err := decode(i); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
