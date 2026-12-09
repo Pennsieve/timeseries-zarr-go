@@ -434,7 +434,8 @@ func (c *ContinuousChannel) readBins(ctx context.Context, l *Level,
 	return bins, nil
 }
 
-// readFloats reads rows [start, stop) of a rank-1 float32 array.
+// readFloats reads rows [start, stop) of a float32 array in row-major
+// order.
 func readFloats(ctx context.Context, a *zarr.Array, start,
 	stop int64) ([]float32, error) {
 	n, err := arrayElements(a, start, stop)

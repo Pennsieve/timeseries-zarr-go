@@ -42,6 +42,15 @@ type EventChannel struct {
 	// when the channel has no text.
 	TextWidth int
 
+	// HasWaveforms reports whether the channel holds a snippet for each
+	// event, and HasWaveformMean whether it holds a mean snippet for each
+	// label.
+	HasWaveforms, HasWaveformMean bool
+
+	// Waveform describes the snippets of the channel. It is nil when the
+	// channel holds neither waveforms nor waveform_mean.
+	Waveform *WaveformInfo
+
 	env          *env
 	nodes        *channelNodes
 	channelCount int
@@ -53,6 +62,8 @@ type EventChannel struct {
 	values         *zarr.Array
 	text           *zarr.Array
 	channels       *zarr.Array
+	waveforms      *zarr.Array
+	waveformMean   *zarr.Array
 
 	// labelCount caches NumLabels when the data fixes it. 0 means unset.
 	labelCount atomic.Int64
@@ -80,6 +91,11 @@ type EventBatch struct {
 	// Channels holds, for each event, the indices of the channels that it
 	// applies to in ascending order. An empty slice names no channel.
 	Channels [][]int
+
+	// Waveforms holds the snippet of each event: Waveform.Samples values
+	// per event in row-major order. It is nil unless the read asked for
+	// waveforms and the channel holds them.
+	Waveforms []float32
 }
 
 // EventReadOptions configures EventChannel.Read. A nil pointer selects
@@ -91,6 +107,11 @@ type EventReadOptions struct {
 	// channels column is wide enough that the batch would exceed 64 Mi
 	// bytes of that column.
 	MaxEvents int
+
+	// Waveforms asks for the snippet of each event. A batch then holds at
+	// most DefaultMaxSamples waveform values. The option has no effect on
+	// a channel without waveforms.
+	Waveforms bool
 }
 
 // layout is the rank and the element type that an array must have.
@@ -105,6 +126,9 @@ var (
 		return d != zarr.Float32
 	}}
 	floatColumn = layout{1, "float32", func(d zarr.DType) bool {
+		return d == zarr.Float32
+	}}
+	floatRows = layout{2, "float32", func(d zarr.DType) bool {
 		return d == zarr.Float32
 	}}
 	byteRows = layout{2, "uint8", func(d zarr.DType) bool {
@@ -172,6 +196,9 @@ func parseEvent(index int, fields tszFields, nodes *channelNodes,
 				"bit per channel of the %d channels, got shape %v", where,
 				width, count, e.channels.Metadata().Shape)
 		}
+	}
+	if err := e.parseWaveforms(); err != nil {
+		return nil, err
 	}
 	return e, nil
 }
@@ -278,6 +305,11 @@ func (e *EventChannel) Read(ctx context.Context, startUs, endUs int64,
 			limit = DefaultMaxEvents
 		}
 		limit = min(limit, e.maxBatchEvents())
+		withWaveforms := o.Waveforms && e.waveforms != nil
+		if withWaveforms {
+			limit = min(limit, max(1, DefaultMaxSamples/
+				int64(e.Waveform.Samples)))
+		}
 		next := func() (job[EventBatch], bool) {
 			if pos >= stop {
 				return nil, false
@@ -286,7 +318,8 @@ func (e *EventChannel) Read(ctx context.Context, startUs, endUs int64,
 			pos = min(stop, pos+limit)
 			to := pos
 			return func(ctx context.Context) (EventBatch, error) {
-				return e.readBatch(ctx, startUs, from, to)
+				return e.readBatch(ctx, startUs, from, to,
+					withWaveforms)
 			}, true
 		}
 		readOrdered(ctx, e.env.readAhead, next, func(b EventBatch,
@@ -379,7 +412,7 @@ func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
 // readBatch reads events [from, to) and keeps those in the window that
 // starts at startUs.
 func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
-	to int64) (EventBatch, error) {
+	to int64, withWaveforms bool) (EventBatch, error) {
 	where := "channel " + strconv.Itoa(e.Index)
 	times, err := readIntegers(ctx, e.events, from, to)
 	if err != nil {
@@ -440,6 +473,13 @@ func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
 		if err != nil {
 			return EventBatch{}, err
 		}
+	}
+	if withWaveforms {
+		rows, err := readFloats(ctx, e.waveforms, from, to)
+		if err != nil {
+			return EventBatch{}, err
+		}
+		batch.Waveforms = selectRows(rows, e.Waveform.Samples, keep)
 	}
 	return batch, nil
 }

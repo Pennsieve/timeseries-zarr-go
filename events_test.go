@@ -423,6 +423,13 @@ type eventData struct {
 	labelNames  []string
 	maxDuration *int64
 	chunk       int
+
+	// snippets is the number of samples in a waveform row. waveforms holds
+	// one row per event and mean holds one row per entry of meanRows.
+	snippets  int
+	waveforms []float32
+	mean      []float32
+	meanRows  int
 }
 
 // eventBundle returns a bundle of 10 channels whose last channel is the
@@ -435,11 +442,11 @@ func eventBundle(t *testing.T, data eventData) *testutil.MemStore {
 		data.chunk = 1024
 	}
 	n := len(data.times)
-	put := func(meta map[string]any, name, dtype string, width int,
-		raw []byte) {
+	put := func(meta map[string]any, name, dtype string, rows, width int,
+		raw []byte, attrs map[string]any) {
 		size := map[string]int{"int64": 8, "uint16": 2, "float32": 4,
 			"uint8": 1}[dtype]
-		shape, chunk := []any{n}, []any{data.chunk}
+		shape, chunk := []any{rows}, []any{data.chunk}
 		rowBytes := size
 		if width > 0 {
 			shape, chunk = append(shape, width), append(chunk, width)
@@ -454,9 +461,9 @@ func eventBundle(t *testing.T, data eventData) *testutil.MemStore {
 				"configuration": map[string]any{"separator": "/"}},
 			"codecs": []any{map[string]any{"name": "bytes",
 				"configuration": map[string]any{"endian": "little"}}},
-			"attributes": map[string]any{},
+			"attributes": attrs,
 		}
-		for k := 0; k*data.chunk < n; k++ {
+		for k := 0; k*data.chunk < rows; k++ {
 			part := make([]byte, data.chunk*rowBytes)
 			copy(part, raw[min(len(raw), k*data.chunk*rowBytes):])
 			key := fmt.Sprintf("9/%s/c/%d", name, k)
@@ -483,38 +490,52 @@ func eventBundle(t *testing.T, data eventData) *testutil.MemStore {
 		if data.maxDuration != nil {
 			tsz["max_duration_us"] = *data.maxDuration
 		}
-		put(meta, "events", "int64", 0, littleEndian(data.times,
+		none := map[string]any{}
+		put(meta, "events", "int64", n, 0, littleEndian(data.times,
 			func(b []byte, v int64) []byte {
 				return binary.LittleEndian.AppendUint64(b, uint64(v))
-			}))
+			}), none)
 		if data.durations != nil {
-			put(meta, "durations", "int64", 0, littleEndian(data.durations,
-				func(b []byte, v int64) []byte {
+			put(meta, "durations", "int64", n, 0, littleEndian(
+				data.durations, func(b []byte, v int64) []byte {
 					return binary.LittleEndian.AppendUint64(b, uint64(v))
-				}))
+				}), none)
 		}
 		if data.labels != nil {
-			put(meta, "labels", "uint16", 0, littleEndian(data.labels,
+			put(meta, "labels", "uint16", n, 0, littleEndian(data.labels,
 				func(b []byte, v uint16) []byte {
 					return binary.LittleEndian.AppendUint16(b, v)
-				}))
+				}), none)
 		}
 		if data.values != nil {
-			put(meta, "values", "float32", 0, littleEndian(data.values,
-				func(b []byte, v float32) []byte {
-					return binary.LittleEndian.AppendUint32(b,
-						math.Float32bits(v))
-				}))
+			put(meta, "values", "float32", n, 0, littleEndian(data.values,
+				littleEndianFloat), none)
 		}
 		if data.text != nil {
-			put(meta, "text", "uint8", data.textWidth,
-				padRows(data.text, data.textWidth))
+			put(meta, "text", "uint8", n, data.textWidth,
+				padRows(data.text, data.textWidth), none)
 		}
 		if data.channels != nil {
-			put(meta, "channels", "uint8", 2, padRows(data.channels, 2))
+			put(meta, "channels", "uint8", n, 2, padRows(data.channels, 2),
+				none)
+		}
+		timing := map[string]any{"tsz": map[string]any{
+			"period_us": 25, "event_sample": 1}}
+		if data.waveforms != nil {
+			put(meta, "waveforms", "float32", n, data.snippets,
+				littleEndian(data.waveforms, littleEndianFloat), timing)
+		}
+		if data.mean != nil {
+			put(meta, "waveform_mean", "float32", data.meanRows,
+				data.snippets, littleEndian(data.mean, littleEndianFloat),
+				timing)
 		}
 	})
 	return s
+}
+
+func littleEndianFloat(b []byte, v float32) []byte {
+	return binary.LittleEndian.AppendUint32(b, math.Float32bits(v))
 }
 
 func littleEndian[T any](values []T, add func([]byte, T) []byte) []byte {

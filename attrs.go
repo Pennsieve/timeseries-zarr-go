@@ -157,3 +157,30 @@ func (f tszFields) optionalNonnegativeTime(where, key string) (int64, bool,
 	}
 	return v, true, nil
 }
+
+// nonnegativeInteger returns the integer from 0 to 2^63 - 1 under key, or
+// def when the key is absent. An integral number written with a fraction
+// is an integer.
+func (f tszFields) nonnegativeInteger(where, key string,
+	def int64) (int64, error) {
+	raw, ok := f[key]
+	if !ok {
+		return def, nil
+	}
+	const want = "an integer from 0 to 2^63 - 1"
+	text := string(bytes.TrimSpace(raw))
+	if text == "" || text[0] == '"' {
+		return 0, f.invalid(where, key, want)
+	}
+	if v, err := strconv.ParseInt(text, 10, 64); err == nil {
+		if v < 0 {
+			return 0, f.invalid(where, key, want)
+		}
+		return v, nil
+	}
+	v, err := strconv.ParseFloat(text, 64)
+	if err != nil || v != math.Trunc(v) || v < 0 || v >= 1<<63 {
+		return 0, f.invalid(where, key, want)
+	}
+	return int64(v), nil
+}
