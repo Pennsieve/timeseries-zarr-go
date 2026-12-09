@@ -180,58 +180,81 @@ func TestDecodeChunkIsSafeForConcurrentUse(t *testing.T) {
 	}
 }
 
+// eachElementPath runs fn once with the reinterpreting path and once with
+// the portable path. The tests that use it must not run in parallel.
+func eachElementPath(t *testing.T, fn func(t *testing.T)) {
+	t.Helper()
+	host := littleEndianHost
+	t.Cleanup(func() { littleEndianHost = host })
+	for _, path := range []struct {
+		name   string
+		little bool
+	}{{"reinterpret", true}, {"portable", false}} {
+		t.Run(path.name, func(t *testing.T) {
+			if path.little && !host {
+				t.Skip("the host is not little-endian")
+			}
+			littleEndianHost = path.little
+			fn(t)
+		})
+	}
+}
+
 func TestDecodeElementsReadsLittleEndian(t *testing.T) {
-	t.Run("float32", func(t *testing.T) {
-		want := []float32{0, -1.5, 3.25e10, float32(math.Inf(1))}
-		src := make([]byte, 4*len(want))
-		for i, v := range want {
-			binary.LittleEndian.PutUint32(src[4*i:], math.Float32bits(v))
-		}
-		got := make([]float32, len(want))
-		decodeElements(got, src)
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
-		}
-	})
-	t.Run("float32 NaN keeps its bits", func(t *testing.T) {
-		src := []byte{0x00, 0x00, 0xc0, 0x7f}
-		got := make([]float32, 1)
-		decodeElements(got, src)
-		if math.Float32bits(got[0]) != 0x7fc00000 {
-			t.Errorf("bits %#x", math.Float32bits(got[0]))
-		}
-	})
-	t.Run("int64", func(t *testing.T) {
-		want := []int64{0, -1, math.MaxInt64, math.MinInt64}
-		src := make([]byte, 8*len(want))
-		for i, v := range want {
-			binary.LittleEndian.PutUint64(src[8*i:], uint64(v))
-		}
-		got := make([]int64, len(want))
-		decodeElements(got, src)
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
-		}
-	})
-	t.Run("uint32", func(t *testing.T) {
-		got := make([]uint32, 2)
-		decodeElements(got, []byte{1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff})
-		if want := []uint32{1, math.MaxUint32}; !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
-		}
-	})
-	t.Run("uint16", func(t *testing.T) {
-		got := make([]uint16, 2)
-		decodeElements(got, []byte{0x34, 0x12, 0xff, 0xff})
-		if want := []uint16{0x1234, 0xffff}; !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
-		}
-	})
-	t.Run("uint8", func(t *testing.T) {
-		got := make([]uint8, 3)
-		decodeElements(got, []byte{9, 8, 7})
-		if want := []uint8{9, 8, 7}; !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
-		}
+	eachElementPath(t, func(t *testing.T) {
+		t.Run("float32", func(t *testing.T) {
+			want := []float32{0, -1.5, 3.25e10, float32(math.Inf(1))}
+			src := make([]byte, 4*len(want))
+			for i, v := range want {
+				binary.LittleEndian.PutUint32(src[4*i:], math.Float32bits(v))
+			}
+			got := make([]float32, len(want))
+			decodeElements(got, src)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+		t.Run("float32 NaN keeps its bits", func(t *testing.T) {
+			src := []byte{0x00, 0x00, 0xc0, 0x7f}
+			got := make([]float32, 1)
+			decodeElements(got, src)
+			if math.Float32bits(got[0]) != 0x7fc00000 {
+				t.Errorf("bits %#x", math.Float32bits(got[0]))
+			}
+		})
+		t.Run("int64", func(t *testing.T) {
+			want := []int64{0, -1, math.MaxInt64, math.MinInt64}
+			src := make([]byte, 8*len(want))
+			for i, v := range want {
+				binary.LittleEndian.PutUint64(src[8*i:], uint64(v))
+			}
+			got := make([]int64, len(want))
+			decodeElements(got, src)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+		t.Run("uint32", func(t *testing.T) {
+			got := make([]uint32, 2)
+			decodeElements(got, []byte{1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff})
+			want := []uint32{1, math.MaxUint32}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+		t.Run("uint16", func(t *testing.T) {
+			got := make([]uint16, 2)
+			decodeElements(got, []byte{0x34, 0x12, 0xff, 0xff})
+			if want := []uint16{0x1234, 0xffff}; !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+		t.Run("uint8", func(t *testing.T) {
+			got := make([]uint8, 3)
+			decodeElements(got, []byte{9, 8, 7})
+			if want := []uint8{9, 8, 7}; !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
 	})
 }

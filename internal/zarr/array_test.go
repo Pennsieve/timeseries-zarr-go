@@ -174,3 +174,13 @@ func TestReadRowsReadsMissingChunksAndAbsentShardsAsFill(t *testing.T) {
 		}
 	})
 }
+
+func TestReadRowsMatchesSourceOnThePortablePath(t *testing.T) {
+	eachElementPath(t, func(t *testing.T) {
+		l := layout{rows: 70, width: 2, chunkRows: 8, perShard: 3, zstd: true}
+		stops := rangeInt64(l.rows)
+		checkWindows(t, l, floatValue, stops, stops)
+		checkWindows(t, l, func(r, c int64) int64 { return -r*977 - c },
+			stops, stops)
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"hash/crc32"
 	"math"
 	"sync"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -61,9 +62,35 @@ func (m *ArrayMetadata) DecodeChunk(data []byte) ([]byte, error) {
 	return decoded, nil
 }
 
+// littleEndianHost reports whether the host stores multibyte integers in
+// little-endian order. Tests clear it to run the portable path.
+var littleEndianHost = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+
+// elementBytes returns the memory of s as bytes. The result aliases s and
+// has the byte order of the host.
+//
+// This is the one place that reinterprets memory. Every Element has no
+// pointers and no padding, and a byte slice has no alignment need, so the
+// view is valid.
+func elementBytes[T Element](s []T) []byte {
+	var zero T
+	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))),
+		len(s)*int(unsafe.Sizeof(zero)))
+}
+
 // decodeElements converts little-endian bytes into dst. The length of src
 // must be len(dst) times the element size.
 func decodeElements[T Element](dst []T, src []byte) {
+	if littleEndianHost {
+		copy(elementBytes(dst), src)
+		return
+	}
+	decodeElementsPortable(dst, src)
+}
+
+// decodeElementsPortable converts little-endian bytes into dst one element
+// at a time, on a host of any byte order.
+func decodeElementsPortable[T Element](dst []T, src []byte) {
 	switch d := any(dst).(type) {
 	case []float32:
 		for i := range d {
