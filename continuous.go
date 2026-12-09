@@ -1,7 +1,10 @@
 package tszarr
 
 import (
+	"context"
+	"math/big"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
 )
@@ -29,6 +32,8 @@ type ContinuousChannel struct {
 	nodes     *channelNodes
 	raw       *zarr.Array
 	runsArray *zarr.Array
+	period    *big.Rat
+	runs      atomic.Pointer[runsState]
 }
 
 // parseContinuous returns the continuous channel that a channel group
@@ -49,6 +54,12 @@ func parseContinuous(index int, fields tszFields, nodes *channelNodes,
 	}
 	if c.OffsetUs, err = fields.timeValue(where, "offset_us", 0); err != nil {
 		return nil, err
+	}
+
+	c.period = entryPeriod(c.RateHz, 1)
+	if c.period == nil {
+		return nil, invalidf("%s: tsz.rate_hz must be a finite number "+
+			"above 0, got %v", where, c.RateHz)
 	}
 
 	raw, err := nodes.array("raw")
@@ -80,4 +91,51 @@ func parseContinuous(index int, fields tszFields, nodes *channelNodes,
 		c.runsArray = reader.Array(nodes.nodePath("runs"), runs)
 	}
 	return c, nil
+}
+
+// EndUs returns the end of the last sample in microseconds, rounded up to
+// a whole microsecond. A window from OffsetUs to EndUs holds every sample.
+// A channel without samples ends at OffsetUs. A channel with runs ends at
+// the exact end of its last run. It reads the runs array on its first call.
+func (c *ContinuousChannel) EndUs(ctx context.Context) (int64, error) {
+	rows, err := c.runTable(ctx)
+	if err != nil {
+		return 0, err
+	}
+	exact := new(big.Rat).SetInt64(c.OffsetUs)
+	count := c.NumSamples
+	if len(rows) > 0 {
+		last := rows[len(rows)-1]
+		exact.SetInt64(last.TimeUs)
+		count = last.NumSamples
+	}
+	span := new(big.Rat).SetInt64(count)
+	exact.Add(exact, span.Mul(span, c.period))
+	end := ceilRat(exact)
+	if !end.IsInt64() {
+		return 0, invalidf("channel %d: the end of the samples does not "+
+			"fit in 64 bits", c.Index)
+	}
+	return end.Int64(), nil
+}
+
+// IndexRange returns the half-open range of raw sample indices that
+// overlap the window [startUs, endUs). A sample that starts at endUs is
+// outside the range. A window that ends at or before its start, or that
+// lies outside the channel, gives an empty range. It reads the runs array
+// on its first call.
+func (c *ContinuousChannel) IndexRange(ctx context.Context, startUs,
+	endUs int64) (first, stop int64, err error) {
+	rows, err := c.runTable(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if rows == nil {
+		first, stop = indexRange(startUs, endUs, c.OffsetUs, c.period,
+			c.NumSamples)
+		return first, stop, nil
+	}
+	first, stop = runIndexRange(startUs, endUs, c.OffsetUs, rows, c.period,
+		c.NumSamples)
+	return first, stop, nil
 }

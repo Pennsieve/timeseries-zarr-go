@@ -83,3 +83,10 @@ func originTimeUs(index, originIndex, originUs int64,
 	elapsed := float64(float64(index-originIndex) * microsecondsPerSecond)
 	return float64(originUs) + float64(elapsed/rateHz)
 }
+
+// ceilRat returns the smallest integer that is at least r.
+func ceilRat(r *big.Rat) *big.Int {
+	n := new(big.Int).Neg(r.Num())
+	n.Div(n, r.Denom())
+	return n.Neg(n)
+}

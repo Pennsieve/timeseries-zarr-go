@@ -1,6 +1,7 @@
 package tszarr
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
@@ -88,6 +89,52 @@ func TestParityGridRanges(t *testing.T) {
 				math.Float64bits(*tc.TimeUs0) {
 				t.Errorf("%s: time of the first entry is %v, want %v",
 					tc.ID, spec, *tc.TimeUs0)
+			}
+		}
+	})
+}
+
+func TestParityRuns(t *testing.T) {
+	eachParityChannel(t, func(t *testing.T, c *ContinuousChannel,
+		want *testutil.ParityChannel) {
+		ctx := context.Background()
+		got, err := c.Runs(ctx)
+		if err != nil {
+			t.Fatalf("Runs() error = %v", err)
+		}
+		if len(got) != len(want.Runs) || (got == nil) != (want.Runs == nil) {
+			t.Fatalf("Runs() = %v, want %v", got, want.Runs)
+		}
+		for i, run := range got {
+			w := want.Runs[i]
+			if run.FirstSample != w[0] || run.NumSamples != w[1] ||
+				run.TimeUs != w[2] {
+				t.Errorf("Runs()[%d] = %+v, want %v", i, run, w)
+			}
+		}
+		end, err := c.EndUs(ctx)
+		if err != nil || end != want.EndUs {
+			t.Errorf("EndUs() = %d, %v, want %d", end, err, want.EndUs)
+		}
+	})
+}
+
+func TestParityRawIndexRanges(t *testing.T) {
+	eachParityChannel(t, func(t *testing.T, c *ContinuousChannel,
+		want *testutil.ParityChannel) {
+		for _, tc := range want.Cases {
+			if tc.Level != 0 {
+				continue
+			}
+			first, stop, err := c.IndexRange(context.Background(),
+				tc.StartUs, tc.EndUs)
+			if err != nil {
+				t.Fatalf("%s: IndexRange() error = %v", tc.ID, err)
+			}
+			if first != tc.First || stop-first != tc.Len {
+				t.Errorf("%s: window [%d, %d) gave [%d, %d), want first "+
+					"%d and %d samples", tc.ID, tc.StartUs, tc.EndUs, first,
+					stop, tc.First, tc.Len)
 			}
 		}
 	})
