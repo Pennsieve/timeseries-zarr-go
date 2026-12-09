@@ -352,19 +352,26 @@ func (e *EventChannel) maxBatchEvents() int64 {
 // events that start before endUs, from the first that can reach startUs.
 func (e *EventChannel) candidates(ctx context.Context, startUs,
 	endUs int64) (first, stop int64, err error) {
-	if startUs != math.MinInt64 && (e.durations == nil ||
-		e.hasMaxDuration) {
+	searchStart := startUs != math.MinInt64 && (e.durations == nil ||
+		e.hasMaxDuration)
+	searchEnd := endUs != math.MaxInt64
+	// The two searches probe the same events until their windows part.
+	var probes map[int64]int64
+	if searchStart || searchEnd {
+		probes = map[int64]int64{}
+	}
+	if searchStart {
 		value := startUs
 		if e.durations != nil {
 			value = saturatingSub(startUs, e.MaxDurationUs)
 		}
-		if first, err = e.firstAtOrAfter(ctx, value, 0); err != nil {
+		if first, err = e.firstAtOrAfter(ctx, value, 0, probes); err != nil {
 			return 0, 0, err
 		}
 	}
 	stop = e.NumEvents
-	if endUs != math.MaxInt64 {
-		stop, err = e.firstAtOrAfter(ctx, endUs, first)
+	if searchEnd {
+		stop, err = e.firstAtOrAfter(ctx, endUs, 0, probes)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -384,9 +391,11 @@ func saturatingSub(a, b int64) int64 {
 // firstAtOrAfter returns the index of the first event from index low whose
 // time is at or after value. It returns NumEvents when every event from
 // low is earlier. It reads one event for each halving of the range until
-// the range fits in one chunk, then the rest of the range in one read.
+// the range fits in one chunk, then the rest of the range in one read. The
+// probes map holds the times that earlier searches of the same read found,
+// by event index, and receives the times of this search.
 func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
-	low int64) (int64, error) {
+	low int64, probes map[int64]int64) (int64, error) {
 	if value == math.MinInt64 {
 		return low, nil
 	}
@@ -394,11 +403,16 @@ func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
 	chunk := e.events.Metadata().ChunkRows()
 	for high-low > chunk {
 		middle := low + (high-low)/2
-		probe, err := readIntegers(ctx, e.events, middle, middle+1)
-		if err != nil {
-			return 0, err
+		time, known := probes[middle]
+		if !known {
+			probe, err := readIntegers(ctx, e.events, middle, middle+1)
+			if err != nil {
+				return 0, err
+			}
+			time = probe[0]
+			probes[middle] = time
 		}
-		if probe[0] < value {
+		if time < value {
 			low = middle + 1
 		} else {
 			high = middle
