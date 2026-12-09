@@ -64,6 +64,7 @@ type EventChannel struct {
 	channels       *zarr.Array
 	waveforms      *zarr.Array
 	waveformMean   *zarr.Array
+	countLevels    []CountLevel
 
 	// labelCount caches NumLabels when the data fixes it. 0 means unset.
 	labelCount atomic.Int64
@@ -196,6 +197,9 @@ func parseEvent(index int, fields tszFields, nodes *channelNodes,
 				"bit per channel of the %d channels, got shape %v", where,
 				width, count, e.channels.Metadata().Shape)
 		}
+	}
+	if err := e.parseCountLevels(); err != nil {
+		return nil, err
 	}
 	if err := e.parseWaveforms(); err != nil {
 		return nil, err

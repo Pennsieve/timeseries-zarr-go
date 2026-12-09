@@ -184,3 +184,16 @@ func (f tszFields) nonnegativeInteger(where, key string,
 	}
 	return int64(v), nil
 }
+
+// positiveTime returns the integer from 1 to 2^53 - 1 under key.
+func (f tszFields) positiveTime(where, key string) (int64, error) {
+	if _, ok := f[key]; !ok {
+		return 0, invalidf("%s: tsz.%s is missing; it must be an integer "+
+			"from 1 to 2^53 - 1", where, key)
+	}
+	v, err := f.timeValue(where, key, 0)
+	if err != nil || v < 1 {
+		return 0, f.invalid(where, key, "an integer from 1 to 2^53 - 1")
+	}
+	return v, nil
+}

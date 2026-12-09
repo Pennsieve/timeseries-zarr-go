@@ -102,22 +102,21 @@ func (e *EventChannel) parseWaveforms() error {
 	return nil
 }
 
-// checkMeanRows checks that waveform_mean has one row per label when the
-// metadata of the channel fixes the number of labels.
+// checkMeanRows checks that waveform_mean has one row per label. The
+// number of labels comes from the metadata of the channel, or from count
+// level 1 when only the data fixes it.
 func (e *EventChannel) checkMeanRows(where string) error {
-	var want int64
-	var reason string
-	switch {
-	case e.LabelNames != nil:
-		want, reason = int64(len(e.LabelNames)), "one per label name"
-	case e.NumEvents == 0:
-		want, reason = 1, "the one category of a channel without events"
-	default:
-		return nil
-	}
-	if shape := e.waveformMean.Metadata().Shape; shape[0] != want {
-		return invalidf("%s: must have %d rows, %s, got shape %v", where,
-			want, reason, shape)
+	shape := e.waveformMean.Metadata().Shape
+	if want, reason := e.knownLabels(); want > 0 {
+		if shape[0] != want {
+			return invalidf("%s: must have %d rows, %s, got shape %v",
+				where, want, reason, shape)
+		}
+	} else if len(e.countLevels) > 0 &&
+		shape[0] != int64(e.countLevels[0].NumLabels) {
+		return invalidf("%s: must have the %d label columns of count level "+
+			"1 as rows, got shape %v", where, e.countLevels[0].NumLabels,
+			shape)
 	}
 	return nil
 }

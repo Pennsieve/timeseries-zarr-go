@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/big"
 	"slices"
-	"sort"
 	"strconv"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
@@ -123,24 +122,9 @@ type LevelReadOptions struct {
 func parseLevels(index int, nodes *channelNodes, rateHz float64,
 	numSamples int64, env *env) ([]Level, error) {
 	where := "channel " + strconv.Itoa(index)
-	for name := range nodes.arrays {
-		if number, ok := canonicalNumber(name); ok && number >= 1 {
-			return nil, invalidf("%s: level %d is an array; a level must "+
-				"be a group that holds minmax", where, number)
-		}
-	}
-	var numbers []int
-	for name := range nodes.groups {
-		if number, ok := canonicalNumber(name); ok && number >= 1 {
-			numbers = append(numbers, number)
-		}
-	}
-	sort.Ints(numbers)
-	for i, number := range numbers {
-		if number != i+1 {
-			return nil, invalidf("%s: levels must be numbered from 1 with "+
-				"no gap, got %s", where, listNumbers(numbers))
-		}
+	numbers, err := levelNumbers(where, "level", memberMinMax, nodes)
+	if err != nil {
+		return nil, err
 	}
 	levels := make([]Level, 0, len(numbers))
 	for _, number := range numbers {
