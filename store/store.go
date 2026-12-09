@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"strings"
 )
@@ -62,6 +63,10 @@ func invalidKey(key, reason string) error {
 func checkRange(op, key string, off, n int64) error {
 	if off < 0 || n < 0 {
 		return fmt.Errorf("store: %s %q: negative offset %d or length %d",
+			op, key, off, n)
+	}
+	if off > math.MaxInt64-n {
+		return fmt.Errorf("store: %s %q: range %d+%d overflows",
 			op, key, off, n)
 	}
 	return nil
