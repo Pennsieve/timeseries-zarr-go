@@ -28,7 +28,7 @@ type ContinuousChannel struct {
 	// NumSamples is the number of raw samples.
 	NumSamples int64
 
-	reader    *zarr.Reader
+	env       *env
 	nodes     *channelNodes
 	raw       *zarr.Array
 	runsArray *zarr.Array
@@ -39,13 +39,13 @@ type ContinuousChannel struct {
 // parseContinuous returns the continuous channel that a channel group
 // describes.
 func parseContinuous(index int, fields tszFields, nodes *channelNodes,
-	reader *zarr.Reader) (*ContinuousChannel, error) {
+	env *env) (*ContinuousChannel, error) {
 	where := "channel " + strconv.Itoa(index)
 	info, err := parseInfo(index, KindContinuous, fields)
 	if err != nil {
 		return nil, err
 	}
-	c := &ContinuousChannel{ChannelInfo: info, reader: reader, nodes: nodes}
+	c := &ContinuousChannel{ChannelInfo: info, env: env, nodes: nodes}
 	if c.Unit, err = fields.requiredString(where, "unit"); err != nil {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func parseContinuous(index int, fields tszFields, nodes *channelNodes,
 		return nil, invalidf("%s: raw must be a rank-1 float32 array, got "+
 			"shape %v and dtype %s", where, raw.Shape, raw.DType)
 	}
-	c.raw = reader.Array(nodes.nodePath("raw"), raw)
+	c.raw = env.reader.Array(nodes.nodePath("raw"), raw)
 	c.NumSamples = raw.Shape[0]
 
 	runs, err := nodes.array("runs")
@@ -88,7 +88,7 @@ func parseContinuous(index int, fields tszFields, nodes *channelNodes,
 				"shape (runs, 3) with at least 1 run, got shape %v and "+
 				"dtype %s", where, runs.Shape, runs.DType)
 		}
-		c.runsArray = reader.Array(nodes.nodePath("runs"), runs)
+		c.runsArray = env.reader.Array(nodes.nodePath("runs"), runs)
 	}
 	return c, nil
 }
@@ -130,12 +130,17 @@ func (c *ContinuousChannel) IndexRange(ctx context.Context, startUs,
 	if err != nil {
 		return 0, 0, err
 	}
-	if rows == nil {
-		first, stop = indexRange(startUs, endUs, c.OffsetUs, c.period,
-			c.NumSamples)
-		return first, stop, nil
-	}
-	first, stop = runIndexRange(startUs, endUs, c.OffsetUs, rows, c.period,
-		c.NumSamples)
+	first, stop = c.rangeIn(rows, startUs, endUs)
 	return first, stop, nil
+}
+
+// rangeIn returns the range of sample indices in a window, given the runs
+// table of the channel.
+func (c *ContinuousChannel) rangeIn(rows []Run, startUs, endUs int64) (first,
+	stop int64) {
+	if rows == nil {
+		return indexRange(startUs, endUs, c.OffsetUs, c.period, c.NumSamples)
+	}
+	return runIndexRange(startUs, endUs, c.OffsetUs, rows, c.period,
+		c.NumSamples)
 }

@@ -42,6 +42,15 @@ type Bundle struct {
 	recording *Recording
 }
 
+// env holds what every channel of a bundle shares.
+type env struct {
+	reader *zarr.Reader
+
+	// readAhead is the number of pieces that a read fetches ahead of the
+	// caller.
+	readAhead int
+}
+
 // fetched is the result of one Get call.
 type fetched struct {
 	data []byte
@@ -50,7 +59,7 @@ type fetched struct {
 
 // openCatalog reads and parses the root zarr.json.
 func openCatalog(ctx context.Context, s store.Store,
-	reader *zarr.Reader) (*catalog, error) {
+	env *env) (*catalog, error) {
 	data, err := s.Get(ctx, "zarr.json")
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, fmt.Errorf("%w: zarr.json: %w", ErrNotBundle, err)
@@ -58,7 +67,7 @@ func openCatalog(ctx context.Context, s store.Store,
 	if err != nil {
 		return nil, fmt.Errorf("tszarr: read zarr.json: %w", err)
 	}
-	return parseCatalog(data, reader)
+	return parseCatalog(data, env)
 }
 
 // Open opens the bundle that the store holds. It reads the root zarr.json
@@ -76,10 +85,16 @@ func Open(ctx context.Context, s store.Store, opts *Options) (*Bundle,
 	case o.CacheBytes < 0:
 		o.CacheBytes = 0
 	}
-	reader := zarr.NewReader(s, &zarr.ReaderOptions{
-		MaxConcurrentReads: o.MaxConcurrentReads,
-		ChunkCacheBytes:    o.CacheBytes,
-	})
+	if o.MaxConcurrentReads < 1 {
+		o.MaxConcurrentReads = DefaultMaxConcurrentReads
+	}
+	shared := &env{
+		reader: zarr.NewReader(s, &zarr.ReaderOptions{
+			MaxConcurrentReads: o.MaxConcurrentReads,
+			ChunkCacheBytes:    o.CacheBytes,
+		}),
+		readAhead: o.MaxConcurrentReads,
+	}
 
 	// recording.json is fetched while the root zarr.json is read and
 	// parsed. The goroutine ends before Open returns.
@@ -91,7 +106,7 @@ func Open(ctx context.Context, s store.Store, opts *Options) (*Bundle,
 		recording <- fetched{data, err}
 	}()
 
-	cat, err := openCatalog(ctx, s, reader)
+	cat, err := openCatalog(ctx, s, shared)
 	if err != nil {
 		cancel()
 		<-recording

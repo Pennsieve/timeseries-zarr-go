@@ -208,7 +208,7 @@ func canonicalNumber(name string) (int, bool) {
 }
 
 // parseCatalog reads the version and the channels from the root zarr.json.
-func parseCatalog(data []byte, reader *zarr.Reader) (*catalog, error) {
+func parseCatalog(data []byte, env *env) (*catalog, error) {
 	attributes, metadata, err := parseRoot(data)
 	if err != nil {
 		return nil, err
@@ -252,7 +252,7 @@ func parseCatalog(data []byte, reader *zarr.Reader) (*catalog, error) {
 	cat := &catalog{version: version, count: len(numbers)}
 	for _, number := range numbers {
 		channel, err := parseChannel(number, headers[strconv.Itoa(number)],
-			groups[number], reader, len(numbers))
+			groups[number], env, len(numbers))
 		if err != nil {
 			return nil, err
 		}
@@ -307,7 +307,7 @@ func splitNodes(metadata map[string]json.RawMessage) (
 // parseChannel returns the channel that a channel group describes, or nil
 // when the kind of the channel is not one this package knows.
 func parseChannel(index int, header nodeHeader, nodes *channelNodes,
-	reader *zarr.Reader, count int) (Channel, error) {
+	env *env, count int) (Channel, error) {
 	where := "channel " + strconv.Itoa(index)
 	fields, err := parseTSZ(header.Attributes, where)
 	if err != nil {
@@ -319,9 +319,9 @@ func parseChannel(index int, header nodeHeader, nodes *channelNodes,
 	}
 	switch kind {
 	case "continuous":
-		return parseContinuous(index, fields, nodes, reader)
+		return parseContinuous(index, fields, nodes, env)
 	case "event":
-		return parseEvent(index, fields, nodes, reader, count)
+		return parseEvent(index, fields, nodes, env, count)
 	}
 	return nil, nil
 }

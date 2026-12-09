@@ -1,10 +1,6 @@
 package tszarr
 
-import (
-	"strconv"
-
-	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
-)
+import "strconv"
 
 // EventChannel is a time-sorted series of events with optional columns.
 //
@@ -12,7 +8,7 @@ import (
 type EventChannel struct {
 	ChannelInfo
 
-	reader       *zarr.Reader
+	env          *env
 	nodes        *channelNodes
 	channelCount int
 }
@@ -20,7 +16,7 @@ type EventChannel struct {
 // parseEvent returns the event channel that a channel group describes.
 // The count is the number of channel groups of the bundle.
 func parseEvent(index int, fields tszFields, nodes *channelNodes,
-	reader *zarr.Reader, count int) (*EventChannel, error) {
+	env *env, count int) (*EventChannel, error) {
 	where := "channel " + strconv.Itoa(index)
 	info, err := parseInfo(index, KindEvent, fields)
 	if err != nil {
@@ -31,7 +27,7 @@ func parseEvent(index int, fields tszFields, nodes *channelNodes,
 	}
 	return &EventChannel{
 		ChannelInfo:  info,
-		reader:       reader,
+		env:          env,
 		nodes:        nodes,
 		channelCount: count,
 	}, nil
