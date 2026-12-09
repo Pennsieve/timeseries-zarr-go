@@ -104,3 +104,57 @@ func readInt64Counts(ctx context.Context, a *zarr.Array, start, stop,
 	}
 	return out, nil
 }
+
+// readIntegers reads rows [start, stop) of an integer array as int64
+// values in row-major order.
+func readIntegers(ctx context.Context, a *zarr.Array, start,
+	stop int64) ([]int64, error) {
+	n, err := arrayElements(a, start, stop)
+	if err != nil {
+		return nil, err
+	}
+	switch a.Metadata().DType {
+	case zarr.Int64:
+		out := make([]int64, n)
+		if err := zarr.ReadRows(ctx, a, start, stop, out); err != nil {
+			return nil, nodeError(a.Path(), err)
+		}
+		return out, nil
+	case zarr.Uint32:
+		return widenIntegers[uint32](ctx, a, start, stop, n)
+	case zarr.Uint16:
+		return widenIntegers[uint16](ctx, a, start, stop, n)
+	case zarr.Uint8:
+		return widenIntegers[uint8](ctx, a, start, stop, n)
+	}
+	return nil, invalidf("%s: values must be integers, got dtype %s",
+		a.Path(), a.Metadata().DType)
+}
+
+// widenIntegers reads an array of an unsigned type as int64 values.
+func widenIntegers[T uint8 | uint16 | uint32](ctx context.Context,
+	a *zarr.Array, start, stop, n int64) ([]int64, error) {
+	narrow := make([]T, n)
+	if err := zarr.ReadRows(ctx, a, start, stop, narrow); err != nil {
+		return nil, nodeError(a.Path(), err)
+	}
+	out := make([]int64, n)
+	for i, v := range narrow {
+		out[i] = int64(v)
+	}
+	return out, nil
+}
+
+// readBytes reads rows [start, stop) of a uint8 array in row-major order.
+func readBytes(ctx context.Context, a *zarr.Array, start,
+	stop int64) ([]byte, error) {
+	n, err := arrayElements(a, start, stop)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, n)
+	if err := zarr.ReadRows(ctx, a, start, stop, out); err != nil {
+		return nil, nodeError(a.Path(), err)
+	}
+	return out, nil
+}

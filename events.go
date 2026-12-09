@@ -1,6 +1,21 @@
 package tszarr
 
-import "strconv"
+import (
+	"bytes"
+	"context"
+	"iter"
+	"math"
+	"sort"
+	"strconv"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
+)
+
+// DefaultMaxEvents is the most events that EventChannel.Read puts in one
+// EventBatch when EventReadOptions.MaxEvents is 0 or less.
+const DefaultMaxEvents = 1 << 16
 
 // EventChannel is a time-sorted series of events with optional columns.
 //
@@ -8,10 +23,94 @@ import "strconv"
 type EventChannel struct {
 	ChannelInfo
 
+	// LabelNames names each label, so that LabelNames[j] names label j.
+	// It is nil when the channel states no names.
+	LabelNames []string
+
+	// NumEvents is the number of events.
+	NumEvents int64
+
+	// MaxDurationUs is the bound that the channel states on every
+	// duration, in microseconds. It is 0 when the channel states none.
+	MaxDurationUs int64
+
+	// HasDurations, HasLabels, HasValues, HasText, and HasChannels report
+	// which per-event columns the channel holds.
+	HasDurations, HasLabels, HasValues, HasText, HasChannels bool
+
+	// TextWidth is the width in bytes of a row of the text column, or 0
+	// when the channel has no text.
+	TextWidth int
+
 	env          *env
 	nodes        *channelNodes
 	channelCount int
+
+	hasMaxDuration bool
+	events         *zarr.Array
+	durations      *zarr.Array
+	labels         *zarr.Array
+	values         *zarr.Array
+	text           *zarr.Array
+	channels       *zarr.Array
+
+	// labelCount caches NumLabels when the data fixes it. 0 means unset.
+	labelCount atomic.Int64
 }
+
+// EventBatch holds consecutive events of a window. Entry i of every
+// non-nil column describes event i of the batch. A column is nil when the
+// channel lacks it.
+type EventBatch struct {
+	// TimesUs is the time of each event in microseconds.
+	TimesUs []int64
+
+	// DurationsUs is the duration of each event in microseconds.
+	DurationsUs []int64
+
+	// Labels is the label of each event.
+	Labels []uint16
+
+	// Values is the value of each event, in the unit of the channel.
+	Values []float32
+
+	// Text is the text of each event.
+	Text []string
+
+	// Channels holds, for each event, the indices of the channels that it
+	// applies to in ascending order. An empty slice names no channel.
+	Channels [][]int
+}
+
+// EventReadOptions configures EventChannel.Read. A nil pointer selects
+// every default.
+type EventReadOptions struct {
+	// MaxEvents is the most events in one EventBatch. A value of 0 or
+	// less selects DefaultMaxEvents. A value above 67108864 (64 Mi) is
+	// the same as 67108864. A batch holds fewer events when the text or
+	// channels column is wide enough that the batch would exceed 64 Mi
+	// bytes of that column.
+	MaxEvents int
+}
+
+// layout is the rank and the element type that an array must have.
+type layout struct {
+	rank   int
+	kind   string
+	accept func(zarr.DType) bool
+}
+
+var (
+	integerColumn = layout{1, "integer", func(d zarr.DType) bool {
+		return d != zarr.Float32
+	}}
+	floatColumn = layout{1, "float32", func(d zarr.DType) bool {
+		return d == zarr.Float32
+	}}
+	byteRows = layout{2, "uint8", func(d zarr.DType) bool {
+		return d == zarr.Uint8
+	}}
+)
 
 // parseEvent returns the event channel that a channel group describes.
 // The count is the number of channel groups of the bundle.
@@ -22,13 +121,444 @@ func parseEvent(index int, fields tszFields, nodes *channelNodes,
 	if err != nil {
 		return nil, err
 	}
-	if info.Unit, err = fields.optionalString(where, "unit"); err != nil {
-		return nil, err
-	}
-	return &EventChannel{
+	e := &EventChannel{
 		ChannelInfo:  info,
 		env:          env,
 		nodes:        nodes,
 		channelCount: count,
-	}, nil
+	}
+	if e.Unit, err = fields.optionalString(where, "unit"); err != nil {
+		return nil, err
+	}
+	if e.LabelNames, err = fields.optionalStringList(where,
+		"label_names"); err != nil {
+		return nil, err
+	}
+	e.MaxDurationUs, e.hasMaxDuration, err =
+		fields.optionalNonnegativeTime(where, "max_duration_us")
+	if err != nil {
+		return nil, err
+	}
+	if e.events, err = e.column("events", integerColumn, -1); err != nil {
+		return nil, err
+	}
+	e.NumEvents = e.events.Metadata().Shape[0]
+	columns := []struct {
+		name string
+		kind layout
+		dest **zarr.Array
+	}{
+		{"durations", integerColumn, &e.durations},
+		{"labels", integerColumn, &e.labels},
+		{"values", floatColumn, &e.values},
+		{"text", byteRows, &e.text},
+		{"channels", byteRows, &e.channels},
+	}
+	for _, c := range columns {
+		if *c.dest, err = e.column(c.name, c.kind, e.NumEvents); err != nil {
+			return nil, err
+		}
+	}
+	e.HasDurations, e.HasLabels = e.durations != nil, e.labels != nil
+	e.HasValues, e.HasText = e.values != nil, e.text != nil
+	e.HasChannels = e.channels != nil
+	if e.text != nil {
+		e.TextWidth = int(e.text.Metadata().Shape[1])
+	}
+	if e.channels != nil {
+		width := int64((count + 7) / 8)
+		if got := e.channels.Metadata().Shape[1]; got != width {
+			return nil, invalidf("%s: channels must have %d columns, one "+
+				"bit per channel of the %d channels, got shape %v", where,
+				width, count, e.channels.Metadata().Shape)
+		}
+	}
+	return e, nil
+}
+
+// column returns the array of an event channel with the given name, or nil
+// when the channel lacks it. A negative rows accepts any number of rows,
+// and the array "events" is the only one that is required.
+func (e *EventChannel) column(name string, l layout,
+	rows int64) (*zarr.Array, error) {
+	where := "channel " + strconv.Itoa(e.Index)
+	meta, err := e.nodes.array(name)
+	if err != nil {
+		return nil, err
+	}
+	want := "a rank-" + strconv.Itoa(l.rank) + " " + l.kind + " array"
+	if rows >= 0 {
+		want += " with " + strconv.FormatInt(rows, 10) + " rows"
+	}
+	if meta == nil {
+		if name == "events" {
+			return nil, invalidf("%s: events is missing; it must be %s",
+				where, want)
+		}
+		return nil, nil
+	}
+	if meta.Rank() != l.rank || !l.accept(meta.DType) ||
+		(rows >= 0 && meta.Shape[0] != rows) {
+		return nil, invalidf("%s: %s must be %s, got shape %v and dtype %s",
+			where, name, want, meta.Shape, meta.DType)
+	}
+	return e.env.reader.Array(e.nodes.nodePath(name), meta), nil
+}
+
+// NumLabels returns the number of label categories. It is the length of
+// LabelNames when the channel has names. Otherwise it is one more than the
+// largest label, or 1 when the channel has no labels or no events. The
+// last case reads the whole labels column on the first call.
+func (e *EventChannel) NumLabels(ctx context.Context) (int, error) {
+	if e.LabelNames != nil {
+		return len(e.LabelNames), nil
+	}
+	if e.labels == nil || e.NumEvents == 0 {
+		return 1, nil
+	}
+	if n := e.labelCount.Load(); n > 0 {
+		return int(n), nil
+	}
+	largest := int64(-1)
+	for from := int64(0); from < e.NumEvents; from += DefaultMaxSamples {
+		to := min(e.NumEvents, from+DefaultMaxSamples)
+		labels, err := readIntegers(ctx, e.labels, from, to)
+		if err != nil {
+			return 0, err
+		}
+		for _, v := range labels {
+			if v < 0 {
+				return 0, invalidf("%s: labels must be at least 0, got %d",
+					e.labels.Path(), v)
+			}
+			largest = max(largest, v)
+		}
+	}
+	if largest >= math.MaxInt32 {
+		return 0, invalidf("%s: label %d is too large", e.labels.Path(),
+			largest)
+	}
+	e.labelCount.Store(largest + 1)
+	return int(largest + 1), nil
+}
+
+// Read yields the events in the window [startUs, endUs) in time order,
+// MaxEvents events at a time. A point event, which has no duration or a
+// duration of 0, is in the window when its time is at or after startUs
+// and before endUs. An interval is in the window when it starts before
+// endUs and ends after startUs. A window that ends before it starts holds
+// no events. A bound of math.MinInt64 for startUs, or math.MaxInt64 for
+// endUs, leaves that side open.
+//
+// A label at or above len(LabelNames), a channel bit at or above the
+// number of channels of the bundle, and text that is not valid UTF-8 are
+// errors that match ErrInvalidBundle. Prefetching and early exit work as in
+// ContinuousChannel.Read.
+func (e *EventChannel) Read(ctx context.Context, startUs, endUs int64,
+	opts *EventReadOptions) iter.Seq2[EventBatch, error] {
+	return func(yield func(EventBatch, error) bool) {
+		var o EventReadOptions
+		if opts != nil {
+			o = *opts
+		}
+		if err := ctx.Err(); err != nil {
+			yield(EventBatch{}, err)
+			return
+		}
+		if endUs < startUs {
+			return
+		}
+		pos, stop, err := e.candidates(ctx, startUs, endUs)
+		if err != nil {
+			yield(EventBatch{}, err)
+			return
+		}
+		limit := int64(o.MaxEvents)
+		if limit <= 0 {
+			limit = DefaultMaxEvents
+		}
+		limit = min(limit, e.maxBatchEvents())
+		next := func() (job[EventBatch], bool) {
+			if pos >= stop {
+				return nil, false
+			}
+			from := pos
+			pos = min(stop, pos+limit)
+			to := pos
+			return func(ctx context.Context) (EventBatch, error) {
+				return e.readBatch(ctx, startUs, from, to)
+			}, true
+		}
+		readOrdered(ctx, e.env.readAhead, next, func(b EventBatch,
+			err error) bool {
+			if err == nil && len(b.TimesUs) == 0 {
+				return true
+			}
+			return yield(b, err)
+		})
+	}
+}
+
+// maxBatchEvents returns the most events that one batch can hold without
+// its widest byte column exceeding maxReadElements bytes. It is at least 1.
+func (e *EventChannel) maxBatchEvents() int64 {
+	width := int64(1)
+	for _, a := range []*zarr.Array{e.text, e.channels} {
+		if a != nil {
+			width = max(width, a.Metadata().RowWidth())
+		}
+	}
+	return max(1, maxReadElements/width)
+}
+
+// candidates returns the range of events that can be in the window: the
+// events that start before endUs, from the first that can reach startUs.
+func (e *EventChannel) candidates(ctx context.Context, startUs,
+	endUs int64) (first, stop int64, err error) {
+	if startUs != math.MinInt64 && (e.durations == nil ||
+		e.hasMaxDuration) {
+		value := startUs
+		if e.durations != nil {
+			value = saturatingSub(startUs, e.MaxDurationUs)
+		}
+		if first, err = e.firstAtOrAfter(ctx, value, 0); err != nil {
+			return 0, 0, err
+		}
+	}
+	stop = e.NumEvents
+	if endUs != math.MaxInt64 {
+		stop, err = e.firstAtOrAfter(ctx, endUs, first)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return first, max(first, stop), nil
+}
+
+// saturatingSub returns a-b for b >= 0, or math.MinInt64 when that
+// underflows.
+func saturatingSub(a, b int64) int64 {
+	if a < math.MinInt64+b {
+		return math.MinInt64
+	}
+	return a - b
+}
+
+// firstAtOrAfter returns the index of the first event from index low whose
+// time is at or after value. It returns NumEvents when every event from
+// low is earlier. It reads one event for each halving of the range until
+// the range fits in one chunk, then the rest of the range in one read.
+func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
+	low int64) (int64, error) {
+	if value == math.MinInt64 {
+		return low, nil
+	}
+	high := e.NumEvents
+	chunk := e.events.Metadata().ChunkRows()
+	for high-low > chunk {
+		middle := low + (high-low)/2
+		probe, err := readIntegers(ctx, e.events, middle, middle+1)
+		if err != nil {
+			return 0, err
+		}
+		if probe[0] < value {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	times, err := readIntegers(ctx, e.events, low, high)
+	if err != nil {
+		return 0, err
+	}
+	return low + int64(sort.Search(len(times), func(i int) bool {
+		return times[i] >= value
+	})), nil
+}
+
+// readBatch reads events [from, to) and keeps those in the window that
+// starts at startUs.
+func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
+	to int64) (EventBatch, error) {
+	where := "channel " + strconv.Itoa(e.Index)
+	times, err := readIntegers(ctx, e.events, from, to)
+	if err != nil {
+		return EventBatch{}, err
+	}
+	var durations []int64
+	var keep []bool
+	if e.durations != nil {
+		if durations, err = readIntegers(ctx, e.durations, from,
+			to); err != nil {
+			return EventBatch{}, err
+		}
+		if startUs != math.MinInt64 {
+			keep = keptIntervals(times, durations, startUs)
+		}
+	}
+	indices := keptIndices(from, to, keep)
+	batch := EventBatch{
+		TimesUs:     selectRows(times, 1, keep),
+		DurationsUs: selectRows(durations, 1, keep),
+	}
+	if e.labels != nil {
+		labels, err := readIntegers(ctx, e.labels, from, to)
+		if err != nil {
+			return EventBatch{}, err
+		}
+		if batch.Labels, err = e.checkLabels(where, selectRows(labels, 1,
+			keep)); err != nil {
+			return EventBatch{}, err
+		}
+	}
+	if e.values != nil {
+		values, err := readFloats(ctx, e.values, from, to)
+		if err != nil {
+			return EventBatch{}, err
+		}
+		batch.Values = selectRows(values, 1, keep)
+	}
+	if e.text != nil {
+		rows, err := readBytes(ctx, e.text, from, to)
+		if err != nil {
+			return EventBatch{}, err
+		}
+		batch.Text, err = decodeText(where, selectRows(rows, e.TextWidth,
+			keep), e.TextWidth, indices)
+		if err != nil {
+			return EventBatch{}, err
+		}
+	}
+	if e.channels != nil {
+		rows, err := readBytes(ctx, e.channels, from, to)
+		if err != nil {
+			return EventBatch{}, err
+		}
+		width := int(e.channels.Metadata().Shape[1])
+		batch.Channels, err = decodeChannels(where, selectRows(rows, width,
+			keep), width, e.channelCount, indices)
+		if err != nil {
+			return EventBatch{}, err
+		}
+	}
+	return batch, nil
+}
+
+// keptIntervals marks the events that overlap a window that starts at
+// startUs: the events that end after it, the point events at or after it,
+// and the intervals whose end overflows int64.
+func keptIntervals(times, durations []int64, startUs int64) []bool {
+	keep := make([]bool, len(times))
+	for i, t := range times {
+		d := durations[i]
+		ends := t + d
+		keep[i] = ends > startUs || (d == 0 && t >= startUs) ||
+			(d > 0 && ends < t)
+	}
+	return keep
+}
+
+// keptIndices returns the index of each event in [from, to) that keep
+// marks, or of every event when keep is nil.
+func keptIndices(from, to int64, keep []bool) []int64 {
+	var out []int64
+	for i := from; i < to; i++ {
+		if keep == nil || keep[i-from] {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// selectRows returns the rows of a row-major array that keep marks, or all
+// rows when keep is nil. A nil slice stays nil. It reuses the array.
+func selectRows[T any](rows []T, width int, keep []bool) []T {
+	if keep == nil || rows == nil {
+		return rows
+	}
+	out := rows[:0]
+	for i, k := range keep {
+		if k {
+			out = append(out, rows[i*width:(i+1)*width]...)
+		}
+	}
+	return out
+}
+
+// checkLabels converts labels to uint16 and checks their range.
+func (e *EventChannel) checkLabels(where string, labels []int64) ([]uint16,
+	error) {
+	limit := int64(math.MaxUint16) + 1
+	phrase := ""
+	if e.LabelNames != nil {
+		limit = int64(len(e.LabelNames))
+		phrase = ", the length of label_names"
+	}
+	out := make([]uint16, len(labels))
+	for i, v := range labels {
+		if v < 0 || v >= limit {
+			return nil, invalidf("%s: labels must be at least 0 and below "+
+				"%d%s, got %d", where, limit, phrase, v)
+		}
+		out[i] = uint16(v)
+	}
+	return out, nil
+}
+
+// decodeText decodes rows of zero-padded UTF-8. The text of a row ends at
+// its first zero byte.
+func decodeText(where string, rows []byte, width int,
+	indices []int64) ([]string, error) {
+	out := make([]string, len(indices))
+	for i, index := range indices {
+		row := rows[i*width : (i+1)*width]
+		if end := bytes.IndexByte(row, 0); end >= 0 {
+			row = row[:end]
+		}
+		if !utf8.Valid(row) {
+			return nil, invalidf("%s: event %d text is not valid UTF-8 at "+
+				"byte %d", where, index, invalidOffset(row))
+		}
+		out[i] = string(row)
+	}
+	return out, nil
+}
+
+// invalidOffset returns the offset of the first byte of s that is not part
+// of valid UTF-8.
+func invalidOffset(s []byte) int {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRune(s[i:])
+		if r == utf8.RuneError && size <= 1 {
+			return i
+		}
+		i += size
+	}
+	return len(s)
+}
+
+// decodeChannels decodes rows of channel bitmasks. Bit k mod 8 of byte
+// k/8, least significant bit first, names channel k.
+func decodeChannels(where string, rows []byte, width, channelCount int,
+	indices []int64) ([][]int, error) {
+	out := make([][]int, len(indices))
+	for i, index := range indices {
+		names := []int{}
+		for j, b := range rows[i*width : (i+1)*width] {
+			for bit := range 8 {
+				if b&(1<<bit) == 0 {
+					continue
+				}
+				k := 8*j + bit
+				if k >= channelCount {
+					return nil, invalidf("%s: event %d sets channel bit "+
+						"%d, and the bundle has %d channels", where, index,
+						k, channelCount)
+				}
+				names = append(names, k)
+			}
+		}
+		out[i] = names
+	}
+	return out, nil
 }

@@ -127,3 +127,33 @@ func (f tszFields) timeValue(where, key string, def int64) (int64, error) {
 	}
 	return int64(v), nil
 }
+
+// optionalStringList returns the non-empty list of strings under key, or
+// nil when the key is absent.
+func (f tszFields) optionalStringList(where, key string) ([]string, error) {
+	raw, ok := f[key]
+	if !ok {
+		return nil, nil
+	}
+	var list []string
+	if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &list) != nil ||
+		len(list) == 0 {
+		return nil, f.invalid(where, key, "a non-empty list of strings")
+	}
+	return list, nil
+}
+
+// optionalNonnegativeTime returns the integer from 0 to 2^53 - 1 under
+// key. It reports false when the key is absent.
+func (f tszFields) optionalNonnegativeTime(where, key string) (int64, bool,
+	error) {
+	if _, ok := f[key]; !ok {
+		return 0, false, nil
+	}
+	v, err := f.timeValue(where, key, 0)
+	if err != nil || v < 0 {
+		return 0, false, f.invalid(where, key,
+			"an integer from 0 to 2^53 - 1")
+	}
+	return v, true, nil
+}
