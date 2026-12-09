@@ -1,9 +1,10 @@
+PYTHON ?= python3
 STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
 TAB := $(shell printf '\t')
 TEXT_FILES = git ls-files --cached --others --exclude-standard \
 	-- '*.go' '*.md' '*.py' '*.yml' '*.txt' Makefile ':!:testdata'
 
-.PHONY: check fmt vet staticcheck test race ascii bench
+.PHONY: check fmt vet staticcheck test race ascii bench fixtures
 
 check: fmt vet staticcheck race ascii
 
@@ -29,3 +30,6 @@ ascii:
 
 bench:
 	go test -run '^$$' -bench . -benchmem ./...
+
+fixtures:
+	$(PYTHON) scripts/sync-fixtures.py
