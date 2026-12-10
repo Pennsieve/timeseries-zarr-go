@@ -1,8 +1,10 @@
 package tszarr
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,18 +119,46 @@ type channelNodes struct {
 // document. The channels of a bundle usually share most of their documents,
 // and the parsed value is read-only. It is safe for concurrent use.
 type parsedArrays struct {
-	mu    sync.Mutex
-	byDoc map[string]*zarr.ArrayMetadata
+	seed maphash.Seed
+	mu   sync.Mutex
+
+	// byHash holds the documents with the same hash together. The
+	// documents are the ones that the channel nodes already hold, so the
+	// memo keeps no copy.
+	byHash map[uint64][]parsedArray
 }
 
-// parse returns the metadata of an array document. A document that fails
-// to parse is parsed again on the next call.
+// parsedArray is the metadata that one document parsed to.
+type parsedArray struct {
+	doc  json.RawMessage
+	meta *zarr.ArrayMetadata
+}
+
+func newParsedArrays() *parsedArrays {
+	return &parsedArrays{seed: maphash.MakeSeed(),
+		byHash: map[uint64][]parsedArray{}}
+}
+
+// find returns the metadata of a document that was parsed before.
+func (p *parsedArrays) find(hash uint64, raw json.RawMessage) (
+	*zarr.ArrayMetadata, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, entry := range p.byHash[hash] {
+		if bytes.Equal(entry.doc, raw) {
+			return entry.meta, true
+		}
+	}
+	return nil, false
+}
+
+// parse returns the metadata of an array document. The document must stay
+// unchanged. A document that fails to parse is parsed again on the next
+// call.
 func (p *parsedArrays) parse(raw json.RawMessage) (*zarr.ArrayMetadata,
 	error) {
-	p.mu.Lock()
-	meta, ok := p.byDoc[string(raw)]
-	p.mu.Unlock()
-	if ok {
+	hash := maphash.Bytes(p.seed, raw)
+	if meta, ok := p.find(hash, raw); ok {
 		return meta, nil
 	}
 	meta, err := zarr.ParseArrayMetadata(raw)
@@ -136,7 +166,7 @@ func (p *parsedArrays) parse(raw json.RawMessage) (*zarr.ArrayMetadata,
 		return nil, err
 	}
 	p.mu.Lock()
-	p.byDoc[string(raw)] = meta
+	p.byHash[hash] = append(p.byHash[hash], parsedArray{raw, meta})
 	p.mu.Unlock()
 	return meta, nil
 }
@@ -310,7 +340,7 @@ func splitNodes(metadata map[string]json.RawMessage) (
 	map[string]nodeHeader, map[int]*channelNodes, error) {
 	headers := make(map[string]nodeHeader, len(metadata))
 	groups := map[int]*channelNodes{}
-	parsed := &parsedArrays{byDoc: map[string]*zarr.ArrayMetadata{}}
+	parsed := newParsedArrays()
 	for path, raw := range metadata {
 		var header nodeHeader
 		if err := json.Unmarshal(raw, &header); err != nil {

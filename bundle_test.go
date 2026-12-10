@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/testutil"
-	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
 	"github.com/pennsieve/timeseries-zarr-go/store"
 )
 
@@ -483,7 +482,7 @@ func TestParsedArraysShareIdenticalDocuments(t *testing.T) {
 		"codecs": [{"name": "bytes",
 			"configuration": {"endian": "little"}}]}`)
 	other := bytes.Replace(doc, []byte("[10]"), []byte("[20]"), 1)
-	parsed := &parsedArrays{byDoc: map[string]*zarr.ArrayMetadata{}}
+	parsed := newParsedArrays()
 	first, err := parsed.parse(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +507,11 @@ func TestParsedArraysShareIdenticalDocuments(t *testing.T) {
 			t.Fatal("parse accepted an invalid document")
 		}
 	}
-	if len(parsed.byDoc) != 2 {
-		t.Errorf("memo holds %d documents, want 2", len(parsed.byDoc))
+	held := 0
+	for _, entries := range parsed.byHash {
+		held += len(entries)
+	}
+	if held != 2 {
+		t.Errorf("memo holds %d documents, want 2", held)
 	}
 }
