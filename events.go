@@ -76,14 +76,14 @@ type EventChannel struct {
 }
 
 // maxRememberedProbes is the most event times that an EventChannel keeps
-// from its searches. It holds the first seven levels of the search of a
-// channel in full.
+// from its searches. It holds the first event of every chunk of a channel
+// of up to 255 chunks.
 const maxRememberedProbes = 255
 
 // probeMemory holds the time of events by event index. A search probes the
-// middle of a range that halves each time, so searches of different windows
-// of one channel start with the same probes. The memory keeps the first
-// ones that it sees and drops the rest.
+// middle of a range of chunks that halves each time, so searches of
+// different windows of one channel start with the same probes. The memory
+// keeps the first ones that it sees and drops the rest.
 type probeMemory struct {
 	mu    sync.RWMutex
 	times map[int64]int64
@@ -393,23 +393,21 @@ func (e *EventChannel) candidates(ctx context.Context, startUs,
 	searchStart := startUs != math.MinInt64 && (e.durations == nil ||
 		e.hasMaxDuration)
 	searchEnd := endUs != math.MaxInt64
-	// The two searches probe the same events until their windows part.
-	var probes map[int64]int64
-	if searchStart || searchEnd {
-		probes = map[int64]int64{}
-	}
+	// The two searches probe the same events until their windows part, and
+	// they often end in the same chunk.
+	state := &searchState{}
 	if searchStart {
 		value := startUs
 		if e.durations != nil {
 			value = saturatingSub(startUs, e.MaxDurationUs)
 		}
-		if first, err = e.firstAtOrAfter(ctx, value, 0, probes); err != nil {
+		if first, err = e.firstAtOrAfter(ctx, value, state); err != nil {
 			return 0, 0, err
 		}
 	}
 	stop = e.NumEvents
 	if searchEnd {
-		stop, err = e.firstAtOrAfter(ctx, endUs, 0, probes)
+		stop, err = e.firstAtOrAfter(ctx, endUs, state)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -426,47 +424,77 @@ func saturatingSub(a, b int64) int64 {
 	return a - b
 }
 
-// firstAtOrAfter returns the index of the first event from index low whose
-// time is at or after value. It returns NumEvents when every event from
-// low is earlier. It reads one event for each halving of the range until
-// the range fits in one chunk, then the rest of the range in one read. A
-// probe that an earlier search of the channel read comes from memory. The
-// probes map holds the times that earlier searches of the same read found,
-// by event index, and receives the times of this search.
-func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
-	low int64, probes map[int64]int64) (int64, error) {
+// searchState holds what the searches of one read found.
+type searchState struct {
+	// times holds the first event of chunks, by event index.
+	times map[int64]int64
+
+	// chunkFrom and chunk hold the events of the last chunk that a search
+	// read, from event index chunkFrom.
+	chunkFrom int64
+	chunk     []int64
+}
+
+// firstAtOrAfter returns the index of the first event whose time is at or
+// after value. It returns NumEvents when every event is earlier. It reads
+// the first event of a chunk for each halving of the chunks, then the one
+// chunk that holds the answer. A probe that an earlier search of the
+// channel read comes from memory. The state holds what earlier searches of
+// the same read found and receives what this search finds.
+func (e *EventChannel) firstAtOrAfter(ctx context.Context, value int64,
+	state *searchState) (int64, error) {
 	if value == math.MinInt64 {
-		return low, nil
+		return 0, nil
 	}
-	high := e.NumEvents
 	chunk := e.events.Metadata().ChunkRows()
-	for high-low > chunk {
+	// The first event of every chunk before low is before value, and the
+	// first event of every chunk from high on is not.
+	low, high := int64(0), (e.NumEvents+chunk-1)/chunk
+	if high == 1 {
+		// The read below holds every event, so a probe adds nothing.
+		low = 1
+	}
+	for low < high {
 		middle := low + (high-low)/2
-		time, known := probes[middle]
+		index := middle * chunk
+		time, known := state.times[index]
 		if !known {
-			time, known = e.searched.get(middle)
+			time, known = e.searched.get(index)
 		}
 		if !known {
-			probe, err := readIntegers(ctx, e.events, middle, middle+1)
+			probe, err := readIntegers(ctx, e.events, index, index+1)
 			if err != nil {
 				return 0, err
 			}
 			time = probe[0]
-			e.searched.put(middle, time)
+			e.searched.put(index, time)
 		}
-		probes[middle] = time
+		if state.times == nil {
+			state.times = map[int64]int64{}
+		}
+		state.times[index] = time
 		if time < value {
 			low = middle + 1
 		} else {
 			high = middle
 		}
 	}
-	times, err := readIntegers(ctx, e.events, low, high)
-	if err != nil {
-		return 0, err
+	if low == 0 {
+		return 0, nil
 	}
-	return low + int64(sort.Search(len(times), func(i int) bool {
-		return times[i] >= value
+	// Events before the last chunk that starts before value are earlier
+	// than that chunk's first event, and so before value.
+	from := (low - 1) * chunk
+	if state.chunk == nil || state.chunkFrom != from {
+		times, err := readIntegers(ctx, e.events, from,
+			min(from+chunk, e.NumEvents))
+		if err != nil {
+			return 0, err
+		}
+		state.chunkFrom, state.chunk = from, times
+	}
+	return from + int64(sort.Search(len(state.chunk), func(i int) bool {
+		return state.chunk[i] >= value
 	})), nil
 }
 

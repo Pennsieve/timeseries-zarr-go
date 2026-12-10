@@ -722,6 +722,36 @@ func TestEventReadSharesSearchProbesWithoutAChunkCache(t *testing.T) {
 	}
 }
 
+func TestEventReadSearchesAcrossChunkBoundaries(t *testing.T) {
+	// Runs of 7 equal times straddle the chunk boundaries at multiples of
+	// 500, and the last chunk is short.
+	times := make([]int64, 2_300)
+	for i := range times {
+		times[i] = int64(i/7) * 10
+	}
+	mem := eventBundle(t, eventData{times: times, chunk: 500})
+	for _, cache := range []int64{-1, 0} {
+		e := openEvents(t, mem, &Options{CacheBytes: cache})
+		last := times[len(times)-1]
+		for start := int64(-20); start <= last+20; start += 10 {
+			for _, width := range []int64{10, 30, 5000} {
+				var want []int64
+				for _, v := range times {
+					if v >= start && v < start+width {
+						want = append(want, v)
+					}
+				}
+				got := readEvents(t, e, start, start+width, nil)
+				if !slices.Equal(got.times, want) {
+					t.Fatalf("cache %d: window [%d, %d): got %d events, "+
+						"want %d", cache, start, start+width,
+						len(got.times), len(want))
+				}
+			}
+		}
+	}
+}
+
 func TestEventReadRemembersSearchProbesAcrossReads(t *testing.T) {
 	const n = 40_000
 	times := make([]int64, n)
