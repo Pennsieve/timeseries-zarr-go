@@ -13,7 +13,8 @@ type layout struct {
 	chunkRows   int64
 	perShard    int64 // inner chunks per shard, 0 for an unsharded array
 	zstd        bool
-	reverse     bool // store the chunks of a shard in reverse order
+	reverse     bool  // store the chunks of a shard in reverse order
+	workerBytes int64 // ArrayMetadata.workerBytes
 
 	missingChunk func(chunk int64) bool // chunk is a global chunk number
 	absentShard  func(shard int64) bool // an unsharded chunk is a shard
@@ -79,6 +80,7 @@ func buildArray[T Element](t testing.TB, l layout,
 		Sharded:         l.perShard > 0,
 		Zstd:            l.zstd,
 		FillBits:        bitsOf(fill),
+		workerBytes:     l.workerBytes,
 	}
 	if l.width > 0 {
 		meta.Shape = append(meta.Shape, l.width)

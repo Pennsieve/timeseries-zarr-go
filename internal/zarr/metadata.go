@@ -107,6 +107,9 @@ type ArrayMetadata struct {
 
 	// Attributes is the raw attributes object, or nil.
 	Attributes json.RawMessage
+
+	// workerBytes replaces minWorkerBytes when it is above 0.
+	workerBytes int64
 }
 
 // Rank returns the number of axes.

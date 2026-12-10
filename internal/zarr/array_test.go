@@ -188,8 +188,8 @@ func TestReadRowsMatchesSourceOnThePortablePath(t *testing.T) {
 	})
 }
 
-// withProcs sets GOMAXPROCS for a test, so that a shard with many chunks
-// decodes on several goroutines.
+// withProcs sets GOMAXPROCS for a test. A layout with workerBytes of 1
+// decodes a shard of small chunks on several goroutines.
 func withProcs(t *testing.T, n int) {
 	t.Helper()
 	previous := runtime.GOMAXPROCS(n)
@@ -203,11 +203,13 @@ func TestReadRowsDecodesAShardOfManyChunksInParallel(t *testing.T) {
 	starts := []int64{0, 1, 3, 4, 95, 200}
 	stops := []int64{60, 199, 200, 201, 397, 400}
 	t.Run("zstd", func(t *testing.T) {
-		l := layout{rows: 400, chunkRows: 4, perShard: 50, zstd: true}
+		l := layout{rows: 400, chunkRows: 4, perShard: 50, zstd: true,
+			workerBytes: 1}
 		checkWindows(t, l, floatValue, starts, stops)
 	})
 	t.Run("plain with missing chunks", func(t *testing.T) {
 		l := layout{rows: 400, width: 2, chunkRows: 4, perShard: 50,
+			workerBytes:  1,
 			missingChunk: func(c int64) bool { return c%7 == 3 }}
 		checkWindows(t, l, floatValue, starts, stops)
 	})
@@ -215,7 +217,8 @@ func TestReadRowsDecodesAShardOfManyChunksInParallel(t *testing.T) {
 
 func TestReadRowsReportsTheLowestCorruptChunkOfAParallelRead(t *testing.T) {
 	withProcs(t, 4)
-	l := layout{rows: 200, chunkRows: 4, perShard: 50, zstd: true}
+	l := layout{rows: 200, chunkRows: 4, perShard: 50, zstd: true,
+		workerBytes: 1}
 	meta, s := buildArray(t, l, floatValue)
 	key := objectName(meta, 0)
 	object := s.objects[key]
@@ -240,7 +243,8 @@ func TestReadRowsReportsTheLowestCorruptChunkOfAParallelRead(t *testing.T) {
 
 func TestReadRowsDecodesAShardOfManyChunksIntoTheCache(t *testing.T) {
 	withProcs(t, 4)
-	l := layout{rows: 400, chunkRows: 4, perShard: 50, zstd: true}
+	l := layout{rows: 400, chunkRows: 4, perShard: 50, zstd: true,
+		workerBytes: 1}
 	meta, s := buildArray(t, l, floatValue)
 	reader := NewReader(s, &ReaderOptions{ChunkCacheBytes: 1 << 20})
 	arr := reader.Array("arr", meta)
@@ -279,5 +283,48 @@ func TestReadRowsDecodesAShardOfManyChunksIntoTheCache(t *testing.T) {
 	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(),
 		"chunk 12:") {
 		t.Fatalf("error = %v, want ErrInvalid for chunk 12", err)
+	}
+}
+
+func TestWorkersForSplitsOnlyWorkThatPaysForAGoroutine(t *testing.T) {
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	// A chunk of 8192 rows holds 32 KiB.
+	tests := []struct {
+		name   string
+		zstd   bool
+		n      int
+		stored int64
+		want   int
+	}{
+		{"one chunk", true, 1, 1 << 20, 1},
+		{"two chunks of 8 KiB", true, 2, 16 << 10, 2},
+		{"many large chunks", true, 100, 1 << 20, 4},
+		{"two small chunks", true, 2, 100, 1},
+		{"few small chunks", true, 4, 4 << 10, 1},
+		{"stored bytes for two goroutines", true, 4, 17 << 10, 2},
+		{"fewer chunks than goroutines", true, 3, 1 << 20, 3},
+		{"chunks that are not compressed", false, 100, 1 << 20, 1},
+		{"chunks that compress to nothing", true, 100, 100, 4},
+	}
+	for _, tt := range tests {
+		m := chunkMetadata(Float32, 8192, tt.zstd)
+		if got := m.workersFor(tt.n, tt.stored); got != tt.want {
+			t.Errorf("%s: workersFor(%d, %d) = %d, want %d", tt.name, tt.n,
+				tt.stored, got, tt.want)
+		}
+	}
+}
+
+func TestWorkersForUsesTheWorkerBytesOfTheMetadata(t *testing.T) {
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	m := chunkMetadata(Float32, 8, true)
+	if got := m.workersFor(4, 100); got != 1 {
+		t.Errorf("workersFor(4, 100) = %d, want 1", got)
+	}
+	m.workerBytes = 1
+	if got := m.workersFor(4, 100); got != 4 {
+		t.Errorf("workersFor(4, 100) with workerBytes 1 = %d, want 4", got)
 	}
 }

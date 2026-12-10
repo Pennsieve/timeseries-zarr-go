@@ -227,7 +227,7 @@ func readShardDirect[T Element](ctx context.Context, a *Array, shard int64,
 		chunkRows: m.ChunkRows(),
 		fill:      fillValue[T](m.FillBits),
 	}
-	if workers := workersFor(len(stored)); workers > 1 {
+	if workers := m.workersFor(len(stored), storedLen(stored)); workers > 1 {
 		return d.decodeParallel(workers)
 	}
 	for k := range stored {
@@ -238,9 +238,10 @@ func readShardDirect[T Element](ctx context.Context, a *Array, shard int64,
 	return nil
 }
 
-// minChunksPerWorker is the fewest chunks that readShardDirect gives to a
-// goroutine.
-const minChunksPerWorker = 8
+// minWorkerBytes is the fewest bytes of work that a goroutine decodes when
+// a shard decodes on several goroutines. Less work than this costs more to
+// start than it saves.
+const minWorkerBytes = 8 << 10
 
 // directDecoder decodes the chunks of one shard into the rows of dst.
 type directDecoder[T Element] struct {
@@ -291,13 +292,31 @@ func (d *directDecoder[T]) decodeParallel(workers int) error {
 	return forRanges(len(shared.stored), workers, shared.decode)
 }
 
-// workersFor returns the number of goroutines that decode n chunks. It is 1
-// when n is too small to split.
-func workersFor(n int) int {
-	if n < 2*minChunksPerWorker {
+// workersFor returns the number of goroutines that decode n chunks that
+// hold storedBytes bytes together. It is 1 for chunks that are not
+// compressed, and when the work is too small to split. The work is the
+// larger of the stored bytes and a sixteenth of the decoded bytes, because
+// a chunk that compresses well still costs time to expand.
+func (m *ArrayMetadata) workersFor(n int, storedBytes int64) int {
+	if !m.Zstd {
 		return 1
 	}
-	return min(runtime.GOMAXPROCS(0), n/minChunksPerWorker)
+	work := max(storedBytes, int64(n)*m.ChunkBytes()/16)
+	perWorker := int64(minWorkerBytes)
+	if m.workerBytes > 0 {
+		perWorker = m.workerBytes
+	}
+	return int(max(1, min(int64(runtime.GOMAXPROCS(0)), int64(n),
+		work/perWorker)))
+}
+
+// storedLen returns the summed length of the chunks.
+func storedLen(chunks [][]byte) int64 {
+	var n int64
+	for _, c := range chunks {
+		n += int64(len(c))
+	}
+	return n
 }
 
 // forRanges runs fn for every index in [0, n) on the given number of
@@ -443,7 +462,7 @@ func (a *Array) fetchChunks(ctx context.Context, shard int64, first,
 		out[slot-first] = chunk
 		return nil
 	}
-	if workers := workersFor(len(need)); workers > 1 {
+	if workers := a.meta.workersFor(len(need), storedLen(stored)); workers > 1 {
 		if err := forRanges(len(need), workers, decode); err != nil {
 			return nil, err
 		}
