@@ -765,7 +765,9 @@ func main() {
 
 The reader keeps two caches in memory for each `Bundle`. They hold decoded
 chunks and shard indexes. Neither expires an entry, so a `Bundle` suits a
-store whose objects do not change. A load that fails is not cached, and
+store whose objects do not change. Each `EventChannel` also remembers the
+times of up to 255 events that its window searches read, whatever the
+chunk cache holds. A load that fails is not cached, and
 concurrent loads of the same bytes share one fetch.
 
 - The chunk cache holds decoded chunks up to `Options.CacheBytes`. It evicts

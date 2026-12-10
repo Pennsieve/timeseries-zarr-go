@@ -722,6 +722,36 @@ func TestEventReadSharesSearchProbesWithoutAChunkCache(t *testing.T) {
 	}
 }
 
+func TestEventReadRemembersSearchProbesAcrossReads(t *testing.T) {
+	const n = 40_000
+	times := make([]int64, n)
+	for i := range times {
+		times[i] = int64(i) * 10
+	}
+	mem := eventBundle(t, eventData{times: times, chunk: 500})
+	counting := testutil.NewCountingStore(mem)
+	e := openEvents(t, counting, &Options{CacheBytes: -1})
+	counting.Reset()
+	readEvents(t, e, 123_450, 123_500, nil)
+	first := counting.Len()
+	counting.Reset()
+	got := readEvents(t, e, 123_450, 123_500, nil)
+	if want := []int64{123_450, 123_460, 123_470, 123_480,
+		123_490}; !slices.Equal(got.times, want) {
+		t.Fatalf("times = %v, want %v", got.times, want)
+	}
+	if second := counting.Len(); second >= first {
+		t.Errorf("the second read sent %d requests, the first %d: %v",
+			second, first, counting.Requests())
+	}
+	counting.Reset()
+	got = readEvents(t, e, 301_000, 301_030, nil)
+	if want := []int64{301_000, 301_010, 301_020}; !slices.Equal(got.times,
+		want) {
+		t.Fatalf("times = %v, want %v", got.times, want)
+	}
+}
+
 func TestEventReadWithoutMaxDurationStartsAtTheFirstEvent(t *testing.T) {
 	data := eventData{
 		times:     []int64{0, 100, 200},

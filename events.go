@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 
@@ -68,6 +69,43 @@ type EventChannel struct {
 
 	// labelCount caches NumLabels when the data fixes it. 0 means unset.
 	labelCount atomic.Int64
+
+	// searched holds the times that window searches read, whatever the
+	// chunk cache holds.
+	searched probeMemory
+}
+
+// maxRememberedProbes is the most event times that an EventChannel keeps
+// from its searches. It holds the first seven levels of the search of a
+// channel in full.
+const maxRememberedProbes = 255
+
+// probeMemory holds the time of events by event index. A search probes the
+// middle of a range that halves each time, so searches of different windows
+// of one channel start with the same probes. The memory keeps the first
+// ones that it sees and drops the rest.
+type probeMemory struct {
+	mu    sync.RWMutex
+	times map[int64]int64
+}
+
+func (m *probeMemory) get(index int64) (int64, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	time, ok := m.times[index]
+	return time, ok
+}
+
+func (m *probeMemory) put(index, time int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.times) >= maxRememberedProbes {
+		return
+	}
+	if m.times == nil {
+		m.times = make(map[int64]int64, 16)
+	}
+	m.times[index] = time
 }
 
 // EventBatch holds consecutive events of a window. Entry i of every
@@ -391,7 +429,8 @@ func saturatingSub(a, b int64) int64 {
 // firstAtOrAfter returns the index of the first event from index low whose
 // time is at or after value. It returns NumEvents when every event from
 // low is earlier. It reads one event for each halving of the range until
-// the range fits in one chunk, then the rest of the range in one read. The
+// the range fits in one chunk, then the rest of the range in one read. A
+// probe that an earlier search of the channel read comes from memory. The
 // probes map holds the times that earlier searches of the same read found,
 // by event index, and receives the times of this search.
 func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
@@ -405,13 +444,17 @@ func (e *EventChannel) firstAtOrAfter(ctx context.Context, value,
 		middle := low + (high-low)/2
 		time, known := probes[middle]
 		if !known {
+			time, known = e.searched.get(middle)
+		}
+		if !known {
 			probe, err := readIntegers(ctx, e.events, middle, middle+1)
 			if err != nil {
 				return 0, err
 			}
 			time = probe[0]
-			probes[middle] = time
+			e.searched.put(middle, time)
 		}
+		probes[middle] = time
 		if time < value {
 			low = middle + 1
 		} else {
