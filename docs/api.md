@@ -42,8 +42,7 @@ fail.
 
 - `Client` sends the requests. The default is `http.DefaultClient`.
 - `Query` returns query parameters, such as a signature, to add to every
-  request. It runs before each attempt, so a refreshed signature applies to a
-  retry.
+  request. It runs before each attempt, so a retry gets a refreshed signature.
 - `OnForbidden` runs when the server answers 403. It returns `true` to send
   the request once more. Otherwise the read fails with `store.ErrForbidden`.
 - `Retries` is the number of extra attempts after a network error or a 5xx
@@ -95,12 +94,12 @@ func main() {
 
 ### Writing your own store
 
-Implement the three methods of `store.Store`. The methods must be safe for
-concurrent use, because the reader calls them from several goroutines. Return
-an error that wraps `store.ErrNotFound` for a missing object. The reader
-treats a missing chunk or shard as a run of fill values. A missing root
-`zarr.json` means the store holds no bundle, and a missing `recording.json`
-means the bundle has no recording.
+Implement the three methods of `store.Store`. The reader calls them from
+several goroutines, so each must be safe for concurrent use. Return an error
+that wraps `store.ErrNotFound` for a missing object. The reader treats a
+missing chunk or shard as a run of fill values. A missing root `zarr.json`
+means the store holds no bundle, and a missing `recording.json` means the
+bundle has no recording.
 
 This store serves a bundle from memory.
 
@@ -770,9 +769,9 @@ func main() {
 The reader keeps two caches in memory for each `Bundle`. They hold decoded
 chunks and shard indexes. Neither expires an entry, so a `Bundle` suits a
 store whose objects do not change. Each `EventChannel` also remembers the
-times of up to 255 events that its window searches read, whatever the
-chunk cache holds. A load that fails is not cached, and
-concurrent loads of the same bytes share one fetch.
+times of up to 255 events that its window searches read, whatever the chunk
+cache holds. A load that fails is not cached. Concurrent loads of the same
+bytes share one fetch.
 
 - The chunk cache holds decoded chunks up to `Options.CacheBytes`. It evicts
   the least recently used chunk first. A chunk larger than the budget is not
@@ -829,7 +828,7 @@ matches `ErrInvalidBundle`.
 
 A read also has limits. One read of a column holds at most 64 Mi elements
 (67108864), and a larger request is an error that asks for a narrower window.
-That error does not match `ErrInvalidBundle`, because the request is at fault.
+That error does not match `ErrInvalidBundle`.
 The options `MaxSamples`, `MaxBins`, and `MaxEvents` bound the size of each
 piece that a read yields. The window of `ReadCounts` has its own limit, which
 the count levels section gives.

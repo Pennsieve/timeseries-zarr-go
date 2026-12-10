@@ -1,19 +1,19 @@
 # timeseries-zarr-go
 
-A Go library that reads TS-Zarr bundles: Zarr v3 groups that hold
-neurophysiology time series as continuous channels (regularly sampled
+A Go library that reads TS-Zarr bundles. A bundle is a Zarr v3 group that
+holds neurophysiology time series: continuous channels (regularly sampled
 signals with optional min/max pyramids) and event channels (spikes, marks,
-and intervals with labels, text, waveforms, and count pyramids). It reads
-from a directory, an HTTP server, or any store you write, and it needs no
+and intervals with labels, text, waveforms, and count pyramids). The library
+reads from a directory, an HTTP server, or any store you write. It needs no
 Zarr library.
 
 ## Specification
 
-The library reads version 1 of the TS-Zarr specification. It was built and
-tested against [the TS-Zarr specification at timeseries-zarr-py
-v0.1.0a14][spec], which defines version 1.0. A bundle of any 1.x version
-opens, and parts that version 1.0 does not define are ignored. A bundle with
-another major version fails with `ErrUnsupportedVersion`.
+The library reads version 1 of the TS-Zarr specification. It is built and
+tested against [the specification at timeseries-zarr-py v0.1.0a14][spec],
+which defines version 1.0. A bundle of any 1.x version opens, and the library
+ignores parts that version 1.0 does not define. A bundle with another major
+version fails with `ErrUnsupportedVersion`.
 
 ## Install
 
