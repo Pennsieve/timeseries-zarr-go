@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,4 +104,38 @@ func TestFileStoreReadsOwnedSlices(t *testing.T) {
 	if a[0] == b[0] {
 		t.Error("two reads share a backing array")
 	}
+}
+
+func TestFileStoreRangeErrors(t *testing.T) {
+	s := NewFileStore(testdataDir)
+	ctx := context.Background()
+	size := int64(len(mustGet(t, s, fixtureKey)))
+	cases := []struct {
+		name string
+		n    int64
+	}{
+		{"past the end", 8},
+		{"a range far larger than the file", 1 << 40},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.GetRange(ctx, fixtureKey, size-4, tc.n)
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("got %v, want io.ErrUnexpectedEOF", err)
+			}
+		})
+	}
+	if _, err := s.GetRange(ctx, "sample.zarr/3", 0, 4); !errors.Is(err,
+		ErrNotFound) {
+		t.Errorf("directory: got %v, want ErrNotFound", err)
+	}
+}
+
+func mustGet(t *testing.T, s Store, key string) []byte {
+	t.Helper()
+	data, err := s.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
