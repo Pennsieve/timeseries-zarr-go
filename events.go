@@ -5,6 +5,7 @@ import (
 	"context"
 	"iter"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -337,7 +338,7 @@ func (e *EventChannel) Read(ctx context.Context, startUs, endUs int64,
 		if endUs < startUs {
 			return
 		}
-		pos, stop, err := e.candidates(ctx, startUs, endUs)
+		pos, stop, searched, err := e.candidates(ctx, startUs, endUs)
 		if err != nil {
 			yield(EventBatch{}, err)
 			return
@@ -361,7 +362,7 @@ func (e *EventChannel) Read(ctx context.Context, startUs, endUs int64,
 			to := pos
 			return func(ctx context.Context) (EventBatch, error) {
 				return e.readBatch(ctx, startUs, from, to,
-					withWaveforms)
+					withWaveforms, searched)
 			}, true
 		}
 		readOrdered(ctx, e.env.readAhead, next, func(b EventBatch,
@@ -387,32 +388,33 @@ func (e *EventChannel) maxBatchEvents() int64 {
 }
 
 // candidates returns the range of events that can be in the window: the
-// events that start before endUs, from the first that can reach startUs.
+// events that start before endUs, from the first that can reach startUs. It
+// also returns what the searches read.
 func (e *EventChannel) candidates(ctx context.Context, startUs,
-	endUs int64) (first, stop int64, err error) {
+	endUs int64) (first, stop int64, state *searchState, err error) {
 	searchStart := startUs != math.MinInt64 && (e.durations == nil ||
 		e.hasMaxDuration)
 	searchEnd := endUs != math.MaxInt64
 	// The two searches probe the same events until their windows part, and
 	// they often end in the same chunk.
-	state := &searchState{}
+	state = &searchState{}
 	if searchStart {
 		value := startUs
 		if e.durations != nil {
 			value = saturatingSub(startUs, e.MaxDurationUs)
 		}
 		if first, err = e.firstAtOrAfter(ctx, value, state); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
 	stop = e.NumEvents
 	if searchEnd {
 		stop, err = e.firstAtOrAfter(ctx, endUs, state)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
-	return first, max(first, stop), nil
+	return first, max(first, stop), state, nil
 }
 
 // saturatingSub returns a-b for b >= 0, or math.MinInt64 when that
@@ -426,13 +428,23 @@ func saturatingSub(a, b int64) int64 {
 
 // searchState holds what the searches of one read found.
 type searchState struct {
-	// times holds the first event of chunks, by event index.
-	times map[int64]int64
+	// probes holds the time of the first event of chunks, by event index.
+	probes map[int64]int64
 
 	// chunkFrom and chunk hold the events of the last chunk that a search
 	// read, from event index chunkFrom.
 	chunkFrom int64
 	chunk     []int64
+}
+
+// eventTimes returns a copy of the times of events [from, to) when the last
+// chunk that a search read holds them, and nil when it does not.
+func (s *searchState) eventTimes(from, to int64) []int64 {
+	if s == nil || s.chunk == nil || from < s.chunkFrom ||
+		to > s.chunkFrom+int64(len(s.chunk)) {
+		return nil
+	}
+	return slices.Clone(s.chunk[from-s.chunkFrom : to-s.chunkFrom])
 }
 
 // firstAtOrAfter returns the index of the first event whose time is at or
@@ -457,7 +469,7 @@ func (e *EventChannel) firstAtOrAfter(ctx context.Context, value int64,
 	for low < high {
 		middle := low + (high-low)/2
 		index := middle * chunk
-		time, known := state.times[index]
+		time, known := state.probes[index]
 		if !known {
 			time, known = e.searched.get(index)
 		}
@@ -469,10 +481,10 @@ func (e *EventChannel) firstAtOrAfter(ctx context.Context, value int64,
 			time = probe[0]
 			e.searched.put(index, time)
 		}
-		if state.times == nil {
-			state.times = map[int64]int64{}
+		if state.probes == nil {
+			state.probes = map[int64]int64{}
 		}
-		state.times[index] = time
+		state.probes[index] = time
 		if time < value {
 			low = middle + 1
 		} else {
@@ -499,13 +511,18 @@ func (e *EventChannel) firstAtOrAfter(ctx context.Context, value int64,
 }
 
 // readBatch reads events [from, to) and keeps those in the window that
-// starts at startUs.
+// starts at startUs. It takes the times from searched when the chunk that
+// the searches read holds them.
 func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
-	to int64, withWaveforms bool) (EventBatch, error) {
+	to int64, withWaveforms bool, searched *searchState) (EventBatch, error) {
 	where := "channel " + strconv.Itoa(e.Index)
-	times, err := readIntegers(ctx, e.events, from, to)
-	if err != nil {
-		return EventBatch{}, err
+	times := searched.eventTimes(from, to)
+	var err error
+	if times == nil {
+		if times, err = readIntegers(ctx, e.events, from,
+			to); err != nil {
+			return EventBatch{}, err
+		}
 	}
 	var durations []int64
 	var keep []bool

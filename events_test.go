@@ -770,9 +770,11 @@ func TestEventReadRemembersSearchProbesAcrossReads(t *testing.T) {
 		123_490}; !slices.Equal(got.times, want) {
 		t.Fatalf("times = %v, want %v", got.times, want)
 	}
-	if second := counting.Len(); second >= first {
-		t.Errorf("the second read sent %d requests, the first %d: %v",
-			second, first, counting.Requests())
+	// The second read finds every probe in memory, and the one chunk of
+	// the window serves both searches and the batch.
+	if second := counting.Len(); second != 1 || first <= second {
+		t.Errorf("the first read sent %d requests and the second %d: %v",
+			first, second, counting.Requests())
 	}
 	counting.Reset()
 	got = readEvents(t, e, 301_000, 301_030, nil)
