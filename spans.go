@@ -32,7 +32,9 @@ type spanSource struct {
 //
 // Level 0 reads the raw samples. When level 1 has a count member, a raw
 // read reads only the samples of the bins whose count is neither 0 nor the
-// number of samples in the bin. A level from 1 reads that level, and
+// number of samples in the bin. A window that spans at least 1 MiB of
+// level 1 counts first reads the counts of a coarser level, which rule out
+// most of those bins. A level from 1 reads that level, and
 // CoarsestLevel reads the coarsest level. Each span runs from the floor of
 // the start of its first entry to the ceiling of the end of its last
 // entry, in whole microseconds. It stays inside the window and inside the
@@ -84,16 +86,26 @@ func (c *ContinuousChannel) Spans(ctx context.Context, startUs, endUs int64,
 	}
 	b := spanBuilder{src: src, offsetUs: c.OffsetUs, low: low, high: high,
 		gapUs: gapUs}
-	pos := first
+	pieces := []rawPiece{{from: first, to: stop}}
+	if src.level == nil {
+		if pieces, err = c.guidePieces(ctx, first, stop); err != nil {
+			return nil, err
+		}
+	}
+	batches := splitPieces(pieces)
 	next := func() (job[populated], bool) {
-		if pos >= stop {
+		if len(batches) == 0 {
 			return nil, false
 		}
-		from := pos
-		pos = min(stop, pos+DefaultMaxSamples)
-		to := pos
+		p := batches[0]
+		batches = batches[1:]
+		if p.full {
+			return func(context.Context) (populated, error) {
+				return populated{[]holdRun{{p.from, p.to}}}, nil
+			}, true
+		}
 		return func(ctx context.Context) (populated, error) {
-			return c.readPopulated(ctx, src.level, from, to)
+			return c.readPopulated(ctx, src.level, p.from, p.to)
 		}, true
 	}
 	var failure error
@@ -234,50 +246,41 @@ func (c *ContinuousChannel) readPopulatedRaw(ctx context.Context, first,
 		mixedFrom, mixedTo = 0, 0
 		return err
 	}
-	// Every bin but the last holds width samples. The last holds the rest.
-	lastBin := l.Bins - 1
-	lastWidth := c.NumSamples - lastBin*width
-	kind := func(i int) int {
-		n := counts[i]
-		switch {
-		case n == 0:
-			return 0
-		case int64(n) == width && firstBin+int64(i) != lastBin,
-			int64(n) == lastWidth && firstBin+int64(i) == lastBin:
-			return 1
-		}
-		return 2
-	}
+	classes := newBinClasses(l, c.NumSamples)
+	lastBin := classes.lastBin - firstBin
 	for i := 0; i < len(counts); {
-		k := kind(i)
+		k := classes.kind(firstBin+int64(i), counts[i])
 		j := i + 1
+		// The runs are long, so each kind has a loop of its own.
 		switch k {
-		case 0:
+		case binEmpty:
 			for j < len(counts) && counts[j] == 0 {
 				j++
 			}
-		case 1:
+		case binFull:
 			for j < len(counts) && int64(counts[j]) == width &&
-				firstBin+int64(j) != lastBin {
+				int64(j) != lastBin {
 				j++
 			}
-			if j < len(counts) && kind(j) == 1 {
+			if j < len(counts) && classes.kind(firstBin+int64(j),
+				counts[j]) == binFull {
 				j++
 			}
 		default:
-			for j < len(counts) && kind(j) == 2 {
+			for j < len(counts) &&
+				classes.kind(firstBin+int64(j), counts[j]) == binMixed {
 				j++
 			}
 		}
 		lo := max(first, (firstBin+int64(i))*width)
 		hi := min(stop, (firstBin+int64(j))*width)
 		switch k {
-		case 1:
+		case binFull:
 			if err := flush(); err != nil {
 				return populated{}, err
 			}
 			scan.mark(lo, hi)
-		case 2:
+		case binMixed:
 			if mixedTo > mixedFrom && lo-mixedTo < gap {
 				mixedTo = hi
 			} else {
@@ -293,6 +296,146 @@ func (c *ContinuousChannel) readPopulatedRaw(ctx context.Context, first,
 		return populated{}, err
 	}
 	return scan.finish(stop), nil
+}
+
+// Kinds of a bin by its count.
+const (
+	binEmpty = iota
+	binFull
+	binMixed
+)
+
+// binClasses classifies the bins of a level by their counts. The count of
+// a bin is the number of finite samples in it.
+type binClasses struct {
+	width, lastBin, lastWidth int64
+}
+
+func newBinClasses(l *Level, numSamples int64) binClasses {
+	// Every bin but the last holds width samples. The last holds the rest.
+	last := l.Bins - 1
+	return binClasses{l.SamplesPerBin, last,
+		numSamples - last*l.SamplesPerBin}
+}
+
+// kind returns binEmpty when the bin holds no finite sample, binFull when
+// every sample is finite, and binMixed otherwise.
+func (b binClasses) kind(bin int64, count uint32) int {
+	switch {
+	case count == 0:
+		return binEmpty
+	case int64(count) == b.width && bin != b.lastBin,
+		int64(count) == b.lastWidth && bin == b.lastBin:
+		return binFull
+	}
+	return binMixed
+}
+
+// rawPiece is a range [from, to) of raw samples. Every sample of a full
+// piece is finite. A piece that is not full holds samples of any kind.
+type rawPiece struct {
+	from, to int64
+	full     bool
+}
+
+// guideBins is the fewest bins of a guide level that a window must span.
+const guideBins = 8
+
+// defaultGuideBytes is the fewest bytes of level 1 counts that a window
+// must span before a read of the counts of a coarse level pays for the
+// extra request.
+const defaultGuideBytes = 1 << 20
+
+// guideLevel returns the coarsest level that holds counts and spans at
+// least guideBins bins of the window, or nil when no level coarser than
+// level 1 does.
+func (c *ContinuousChannel) guideLevel(samples int64) *Level {
+	for i := len(c.levels) - 1; i > 0; i-- {
+		l := &c.levels[i]
+		if l.count != nil && l.SamplesPerBin*guideBins <= samples {
+			return l
+		}
+	}
+	return nil
+}
+
+// guidePieces splits the raw samples [first, stop) into pieces that the
+// counts of a coarse level classify. It leaves out a bin that holds no
+// finite sample and marks a bin of finite samples as full. A piece that is
+// not full still needs the counts of level 1, which readPopulatedRaw reads.
+// Pieces that lie less than a chunk of level 1 counts apart join into one
+// piece, so that they share the chunks of one read. Without a guide level
+// the result is one piece that is not full.
+func (c *ContinuousChannel) guidePieces(ctx context.Context, first,
+	stop int64) ([]rawPiece, error) {
+	whole := []rawPiece{{from: first, to: stop}}
+	if first >= stop {
+		return nil, nil
+	}
+	if len(c.levels) == 0 || c.levels[0].count == nil {
+		return whole, nil
+	}
+	finest := &c.levels[0]
+	countBytes := (stop - first) / finest.SamplesPerBin *
+		int64(finest.count.Metadata().DType.Size())
+	if countBytes < c.env.guideBytes {
+		return whole, nil
+	}
+	l := c.guideLevel(stop - first)
+	if l == nil {
+		return whole, nil
+	}
+	width := l.SamplesPerBin
+	firstBin, endBin := first/width, (stop+width-1)/width
+	counts, err := readCounts(ctx, l.count, firstBin, endBin)
+	if err != nil {
+		return nil, err
+	}
+	reach := finest.count.Metadata().ChunkRows() * finest.SamplesPerBin
+	classes := newBinClasses(l, c.NumSamples)
+	var pieces []rawPiece
+	lastMixed := -1
+	for i := 0; i < len(counts); {
+		kind := classes.kind(firstBin+int64(i), counts[i])
+		j := i + 1
+		for j < len(counts) &&
+			classes.kind(firstBin+int64(j), counts[j]) == kind {
+			j++
+		}
+		lo := max(first, (firstBin+int64(i))*width)
+		hi := min(stop, (firstBin+int64(j))*width)
+		i = j
+		switch kind {
+		case binFull:
+			pieces = append(pieces, rawPiece{lo, hi, true})
+		case binMixed:
+			if lastMixed >= 0 && lo-pieces[lastMixed].to < reach {
+				pieces = pieces[:lastMixed+1]
+				pieces[lastMixed].to = hi
+				continue
+			}
+			pieces = append(pieces, rawPiece{from: lo, to: hi})
+			lastMixed = len(pieces) - 1
+		}
+	}
+	return pieces, nil
+}
+
+// splitPieces cuts every piece that is not full into batches of at most
+// DefaultMaxSamples samples.
+func splitPieces(pieces []rawPiece) []rawPiece {
+	var out []rawPiece
+	for _, p := range pieces {
+		if p.full {
+			out = append(out, p)
+			continue
+		}
+		for from := p.from; from < p.to; from += DefaultMaxSamples {
+			out = append(out, rawPiece{from: from,
+				to: min(p.to, from+DefaultMaxSamples)})
+		}
+	}
+	return out
 }
 
 // scanRaw reads the raw samples [first, stop) and records the finite ones.

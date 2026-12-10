@@ -2,8 +2,11 @@ package tszarr
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -40,6 +43,7 @@ func TestSpansOfRawSamplesUseCounts(t *testing.T) {
 	ctx := context.Background()
 	eachParityChannel(t, func(t *testing.T, c *ContinuousChannel,
 		want *testutil.ParityChannel) {
+		guideEverything(c)
 		if len(c.levels) == 0 || c.levels[0].count == nil {
 			t.Skip("the channel has no counts")
 		}
@@ -304,15 +308,18 @@ func TestSpansReportsErrors(t *testing.T) {
 			t.Errorf("error = %v, want store.ErrForbidden", err)
 		}
 	})
-	t.Run("store failure on the counts of a raw read", func(t *testing.T) {
-		s := &selective{Store: fixtureStore(t, "continuous_dropout"),
-			fail: map[string]error{"0/1/count/c/0": store.ErrForbidden}}
-		c := openSynthetic(t, s, nil)
-		if _, err := c.Spans(context.Background(), windowStart, windowEnd,
-			0, 0); !errors.Is(err, store.ErrForbidden) {
-			t.Errorf("error = %v, want store.ErrForbidden", err)
-		}
-	})
+	for _, key := range []string{"0/1/count/c/0", "0/4/count/c/0"} {
+		t.Run("store failure on "+key+" in a raw read", func(t *testing.T) {
+			s := &failingObjects{Store: fixtureStore(t, "continuous_dropout"),
+				fail: map[string]error{key: store.ErrForbidden}}
+			c := openSynthetic(t, s, nil)
+			guideEverything(c)
+			if _, err := c.Spans(context.Background(), windowStart,
+				windowEnd, 0, 0); !errors.Is(err, store.ErrForbidden) {
+				t.Errorf("error = %v, want store.ErrForbidden", err)
+			}
+		})
+	}
 	t.Run("corrupt counts", func(t *testing.T) {
 		s := fixtureStore(t, "continuous_dropout")
 		s.Set("0/1/count/c/0", []byte{1, 2, 3})
@@ -330,4 +337,221 @@ func TestSpansReportsErrors(t *testing.T) {
 			t.Errorf("error = %v, want ErrInvalidBundle", err)
 		}
 	})
+}
+
+// failingObjects fails every kind of read of the objects it lists.
+type failingObjects struct {
+	store.Store
+	fail map[string]error
+}
+
+func (s *failingObjects) Get(ctx context.Context, key string) ([]byte,
+	error) {
+	if err, ok := s.fail[key]; ok {
+		return nil, err
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func (s *failingObjects) GetRange(ctx context.Context, key string, off,
+	n int64) ([]byte, error) {
+	if err, ok := s.fail[key]; ok {
+		return nil, err
+	}
+	return s.Store.GetRange(ctx, key, off, n)
+}
+
+func (s *failingObjects) GetSuffix(ctx context.Context, key string,
+	n int64) ([]byte, error) {
+	if err, ok := s.fail[key]; ok {
+		return nil, err
+	}
+	return s.Store.GetSuffix(ctx, key, n)
+}
+
+// guideEverything lets every window of the bundle of c use the counts of
+// a coarse level.
+func guideEverything(c *ContinuousChannel) {
+	c.env.guideBytes = 0
+}
+
+// levelStore returns the bundle of syntheticStore with levels of the given
+// widths, each holding minmax and count in uncompressed chunks of 64 bins.
+func levelStore(t *testing.T, values []float32,
+	widths []int64) *testutil.MemStore {
+	t.Helper()
+	const chunk = 64
+	s := syntheticStore(t, values, 100)
+	array := func(shape []any, dtype string, fill any) map[string]any {
+		chunks := append([]any{chunk}, shape[1:]...)
+		return map[string]any{
+			"zarr_format": 3, "node_type": "array", "shape": shape,
+			"data_type": dtype, "fill_value": fill,
+			"chunk_grid": map[string]any{"name": "regular",
+				"configuration": map[string]any{"chunk_shape": chunks}},
+			"chunk_key_encoding": map[string]any{"name": "default",
+				"configuration": map[string]any{"separator": "/"}},
+			"codecs": []any{map[string]any{"name": "bytes",
+				"configuration": map[string]any{"endian": "little"}}},
+			"attributes": map[string]any{}, "storage_transformers": []any{},
+		}
+	}
+	type member struct {
+		counts  []uint32
+		minmax  []float32
+		numBins int
+	}
+	members := make([]member, len(widths))
+	for k, width := range widths {
+		bins := (len(values) + int(width) - 1) / int(width)
+		m := member{counts: make([]uint32, bins),
+			minmax: make([]float32, 2*bins), numBins: bins}
+		for i := range bins {
+			lo, hi := float32(math.Inf(1)), float32(math.Inf(-1))
+			for _, v := range values[i*int(width) : min(len(values),
+				(i+1)*int(width))] {
+				if isFinite(v) {
+					m.counts[i]++
+					lo, hi = min(lo, v), max(hi, v)
+				}
+			}
+			if m.counts[i] == 0 {
+				lo, hi = float32(math.NaN()), float32(math.NaN())
+			}
+			m.minmax[2*i], m.minmax[2*i+1] = lo, hi
+		}
+		members[k] = m
+	}
+	s.EditJSON(t, "zarr.json", func(doc map[string]any) {
+		nodes := testutil.Metadata(t, doc)
+		for k, width := range widths {
+			name := fmt.Sprintf("0/%d", k+1)
+			nodes[name] = map[string]any{"zarr_format": 3,
+				"node_type": "group", "attributes": map[string]any{
+					"tsz": map[string]any{"period_us": width * 1000}}}
+			bins := members[k].numBins
+			nodes[name+"/count"] = array([]any{bins}, "uint32", 0)
+			minmax := array([]any{bins, 2}, "float32", "NaN")
+			minmax["dimension_names"] = []any{"time", nil}
+			nodes[name+"/minmax"] = minmax
+		}
+	})
+	for k := range widths {
+		m := members[k]
+		for i := 0; i*chunk < m.numBins; i++ {
+			var counts, minmax []byte
+			for j := i * chunk; j < (i+1)*chunk; j++ {
+				var count uint32
+				pair := []float32{float32(math.NaN()), float32(math.NaN())}
+				if j < m.numBins {
+					count = m.counts[j]
+					pair = m.minmax[2*j : 2*j+2]
+				}
+				counts = binary.LittleEndian.AppendUint32(counts, count)
+				for _, v := range pair {
+					minmax = binary.LittleEndian.AppendUint32(minmax,
+						math.Float32bits(v))
+				}
+			}
+			s.Set(fmt.Sprintf("0/%d/count/c/%d", k+1, i), counts)
+			s.Set(fmt.Sprintf("0/%d/minmax/c/%d/0", k+1, i), minmax)
+		}
+	}
+	return s
+}
+
+// TestSpansOfRawSamplesWalkCoarseLevels checks that raw spans guided by
+// coarse levels equal the spans of a read of every sample, over random
+// patterns of finite and missing samples.
+func TestSpansOfRawSamplesWalkCoarseLevels(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewPCG(1, 2))
+	widths := []int64{4, 16, 64, 256, 1024}
+	for trial := range 12 {
+		n := 3000 + rng.IntN(9000)
+		values := make([]float32, n)
+		for i := range values {
+			values[i] = float32(i)
+		}
+		// Long stretches of NaN, and lone NaN samples.
+		for range rng.IntN(6) {
+			from := rng.IntN(n)
+			for i := from; i < min(n, from+rng.IntN(2500)); i++ {
+				values[i] = float32(math.NaN())
+			}
+		}
+		for range rng.IntN(5) {
+			values[rng.IntN(n)] = float32(math.NaN())
+		}
+		if trial == 0 {
+			clear(values)
+		}
+		c := openSynthetic(t, levelStore(t, values, widths), nil)
+		guideEverything(c)
+		if got := len(c.levels); got != len(widths) {
+			t.Fatalf("channel has %d levels, want %d", got, len(widths))
+		}
+		for range 25 {
+			start := int64(rng.IntN(n)-100) * 1000
+			end := start + int64(rng.IntN(n))*1000
+			gap := int64(rng.IntN(3)) * 3000
+			guided, err := c.Spans(ctx, start, end, 0, gap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			levels := c.levels
+			c.levels = nil
+			plain, err := c.Spans(ctx, start, end, 0, gap)
+			c.levels = levels
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(guided, plain) {
+				t.Fatalf("trial %d window [%d, %d) gap %d: guided %v, "+
+					"plain %v", trial, start, end, gap, guided, plain)
+			}
+		}
+	}
+}
+
+func TestSpansOfRawSamplesReadOnlyTheCoarseCounts(t *testing.T) {
+	values := make([]float32, 8192)
+	for i := range values {
+		values[i] = float32(i)
+	}
+	counting := testutil.NewCountingStore(levelStore(t, values,
+		[]int64{4, 16, 64, 256, 1024}))
+	c := openSynthetic(t, counting, nil)
+	guideEverything(c)
+	counting.Reset()
+	got := spansOf(t, c, 0, 0)
+	if want := []Span{{0, 8_192_000}}; !slices.Equal(got, want) {
+		t.Errorf("Spans() = %v, want %v", got, want)
+	}
+	for _, r := range counting.Requests() {
+		if !strings.HasPrefix(r.Key, "0/5/count/") {
+			t.Errorf("request %v reads beyond the counts of level 5", r)
+		}
+	}
+	if counting.Len() == 0 {
+		t.Error("the read made no request")
+	}
+}
+
+func TestSpansOfShortWindowsSkipTheCoarseCounts(t *testing.T) {
+	values := make([]float32, 8192)
+	for i := range values {
+		values[i] = float32(i)
+	}
+	counting := testutil.NewCountingStore(levelStore(t, values,
+		[]int64{4, 16, 64, 256, 1024}))
+	c := openSynthetic(t, counting, nil)
+	counting.Reset()
+	spansOf(t, c, 0, 0)
+	for _, r := range counting.Requests() {
+		if strings.Contains(r.Key, "/count/") &&
+			!strings.HasPrefix(r.Key, "0/1/count/") {
+			t.Errorf("request %v reads counts beyond level 1", r)
+		}
+	}
 }

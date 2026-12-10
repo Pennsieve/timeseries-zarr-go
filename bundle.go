@@ -49,6 +49,10 @@ type env struct {
 	// readAhead is the number of pieces that a read fetches ahead of the
 	// caller.
 	readAhead int
+
+	// guideBytes is the fewest bytes of level 1 counts that a window must
+	// span before a raw read uses the counts of a coarser level.
+	guideBytes int64
 }
 
 // fetched is the result of one Get call.
@@ -93,7 +97,8 @@ func Open(ctx context.Context, s store.Store, opts *Options) (*Bundle,
 			MaxConcurrentReads: o.MaxConcurrentReads,
 			ChunkCacheBytes:    o.CacheBytes,
 		}),
-		readAhead: o.MaxConcurrentReads,
+		readAhead:  o.MaxConcurrentReads,
+		guideBytes: defaultGuideBytes,
 	}
 
 	// recording.json is fetched while the root zarr.json is read and
