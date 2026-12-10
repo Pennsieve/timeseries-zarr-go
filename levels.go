@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
 )
@@ -376,11 +377,35 @@ func (c *ContinuousChannel) ReadLevel(ctx context.Context, level int,
 	}
 }
 
+// minPooledBins is the fewest bins for which readBins takes its buffer from
+// pairBuffers. A smaller buffer costs less to allocate than to pool.
+const minPooledBins = 1 << 14
+
+// pairBuffers holds the buffers that readBins reads minmax pairs into
+// before it splits them into the Min and Max columns.
+var pairBuffers sync.Pool
+
+// getPairs returns a buffer with room for n values.
+func getPairs(n int64) *[]float32 {
+	if b, ok := pairBuffers.Get().(*[]float32); ok && int64(cap(*b)) >= n {
+		return b
+	}
+	b := make([]float32, n)
+	return &b
+}
+
 // readBins reads bins [first, stop) of a level.
 func (c *ContinuousChannel) readBins(ctx context.Context, l *Level,
 	sel selectedMembers, first, stop int64) (Bins, error) {
 	n := stop - first
-	pairs := make([]float32, 2*n)
+	var pairs []float32
+	if n >= minPooledBins {
+		buffer := getPairs(2 * n)
+		defer pairBuffers.Put(buffer)
+		pairs = (*buffer)[:2*n]
+	} else {
+		pairs = make([]float32, 2*n)
+	}
 	if err := zarr.ReadRows(ctx, l.minmax, first, stop, pairs); err != nil {
 		return Bins{}, nodeError(l.minmax.Path(), err)
 	}
