@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
 )
@@ -107,6 +108,37 @@ type channelNodes struct {
 
 	// arrays holds the metadata document of each array below it.
 	arrays map[string]json.RawMessage
+
+	// parsed holds the arrays parsed so far.
+	parsed *parsedArrays
+}
+
+// parsedArrays remembers the metadata parsed from each distinct array
+// document. The channels of a bundle usually share most of their documents,
+// and the parsed value is read-only. It is safe for concurrent use.
+type parsedArrays struct {
+	mu    sync.Mutex
+	byDoc map[string]*zarr.ArrayMetadata
+}
+
+// parse returns the metadata of an array document. A document that fails
+// to parse is parsed again on the next call.
+func (p *parsedArrays) parse(raw json.RawMessage) (*zarr.ArrayMetadata,
+	error) {
+	p.mu.Lock()
+	meta, ok := p.byDoc[string(raw)]
+	p.mu.Unlock()
+	if ok {
+		return meta, nil
+	}
+	meta, err := zarr.ParseArrayMetadata(raw)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.byDoc[string(raw)] = meta
+	p.mu.Unlock()
+	return meta, nil
 }
 
 // array parses the metadata of the array at the relative path. It returns
@@ -116,7 +148,7 @@ func (n *channelNodes) array(rel string) (*zarr.ArrayMetadata, error) {
 	if !ok {
 		return nil, nil
 	}
-	meta, err := zarr.ParseArrayMetadata(raw)
+	meta, err := n.parsed.parse(raw)
 	if err != nil {
 		return nil, nodeError(n.nodePath(rel), err)
 	}
@@ -278,6 +310,7 @@ func splitNodes(metadata map[string]json.RawMessage) (
 	map[string]nodeHeader, map[int]*channelNodes, error) {
 	headers := make(map[string]nodeHeader, len(metadata))
 	groups := map[int]*channelNodes{}
+	parsed := &parsedArrays{byDoc: map[string]*zarr.ArrayMetadata{}}
 	for path, raw := range metadata {
 		var header nodeHeader
 		if err := json.Unmarshal(raw, &header); err != nil {
@@ -298,6 +331,7 @@ func splitNodes(metadata map[string]json.RawMessage) (
 				path:   path,
 				groups: map[string]json.RawMessage{},
 				arrays: map[string]json.RawMessage{},
+				parsed: parsed,
 			}
 		}
 	}

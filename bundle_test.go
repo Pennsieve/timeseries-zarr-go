@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pennsieve/timeseries-zarr-go/internal/testutil"
+	"github.com/pennsieve/timeseries-zarr-go/internal/zarr"
 	"github.com/pennsieve/timeseries-zarr-go/store"
 )
 
@@ -469,5 +470,45 @@ func TestOptions(t *testing.T) {
 				t.Errorf("got %d channels, want 6", len(b.Channels()))
 			}
 		})
+	}
+}
+
+func TestParsedArraysShareIdenticalDocuments(t *testing.T) {
+	doc := json.RawMessage(`{"zarr_format": 3, "node_type": "array",
+		"shape": [10], "data_type": "float32",
+		"chunk_grid": {"name": "regular",
+			"configuration": {"chunk_shape": [10]}},
+		"chunk_key_encoding": {"name": "default"},
+		"fill_value": "NaN",
+		"codecs": [{"name": "bytes",
+			"configuration": {"endian": "little"}}]}`)
+	other := bytes.Replace(doc, []byte("[10]"), []byte("[20]"), 1)
+	parsed := &parsedArrays{byDoc: map[string]*zarr.ArrayMetadata{}}
+	first, err := parsed.parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := parsed.parse(append(json.RawMessage(nil), doc...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != again {
+		t.Error("identical documents parsed to different values")
+	}
+	changed, err := parsed.parse(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed == first || changed.Shape[0] != 20 {
+		t.Errorf("a different document returned shape %v", changed.Shape)
+	}
+	bad := json.RawMessage(`{"zarr_format": 2}`)
+	for range 2 {
+		if _, err := parsed.parse(bad); err == nil {
+			t.Fatal("parse accepted an invalid document")
+		}
+	}
+	if len(parsed.byDoc) != 2 {
+		t.Errorf("memo holds %d documents, want 2", len(parsed.byDoc))
 	}
 }
