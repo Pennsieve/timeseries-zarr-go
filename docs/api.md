@@ -590,6 +590,12 @@ the first zero byte of its row.
 largest label, or 1 for a channel without labels or events. That last case
 reads the whole labels column on the first call.
 
+`EventChannel.TimeRangeUs(ctx)` returns the start time of the first event and
+the start time of the last event, in microseconds as stored. The last time
+leaves out the duration of the last event. A channel without events returns
+0 and 0, so check `NumEvents` first. The first call reads one row at each end
+of the events array, and later calls read nothing.
+
 ```go
 package main
 

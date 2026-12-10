@@ -71,6 +71,9 @@ type EventChannel struct {
 	// labelCount caches NumLabels when the data fixes it. 0 means unset.
 	labelCount atomic.Int64
 
+	// timeRange caches TimeRangeUs after its first successful read.
+	timeRange atomic.Pointer[[2]int64]
+
 	// searched holds the times that window searches read, whatever the
 	// chunk cache holds.
 	searched probeMemory
@@ -310,6 +313,39 @@ func (e *EventChannel) NumLabels(ctx context.Context) (int, error) {
 	}
 	e.labelCount.Store(largest + 1)
 	return int(largest + 1), nil
+}
+
+// TimeRangeUs returns the start time of the first event and the start time
+// of the last event, in microseconds as stored. Event times never decrease,
+// so the two times bound every event time of the channel. The last time
+// leaves out the duration of the last event.
+//
+// A channel without events returns 0, 0, and nil. NumEvents tells this case
+// apart from a channel whose events are all at time 0.
+//
+// The first call reads one row at each end of the events array. Later calls
+// return the same times and read nothing. A failed read is not remembered.
+func (e *EventChannel) TimeRangeUs(ctx context.Context) (firstUs,
+	lastUs int64, err error) {
+	if e.NumEvents == 0 {
+		return 0, 0, nil
+	}
+	if known := e.timeRange.Load(); known != nil {
+		return known[0], known[1], nil
+	}
+	first, err := readIntegers(ctx, e.events, 0, 1)
+	if err != nil {
+		return 0, 0, err
+	}
+	last := first
+	if e.NumEvents > 1 {
+		last, err = readIntegers(ctx, e.events, e.NumEvents-1, e.NumEvents)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	e.timeRange.Store(&[2]int64{first[0], last[0]})
+	return first[0], last[0], nil
 }
 
 // Read yields the events in the window [startUs, endUs) in time order,

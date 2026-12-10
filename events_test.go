@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1078,5 +1079,129 @@ func TestEventIndexer(t *testing.T) {
 		if got := eventIndexer(100, nil)(i); got != int64(100+i) {
 			t.Errorf("event %d without keep has index %d", i, got)
 		}
+	}
+}
+
+func TestTimeRangeMatchesManifest(t *testing.T) {
+	manifest := testutil.LoadManifest(t)
+	for _, name := range manifest.SortedNames() {
+		fixture := manifest.Fixtures[name]
+		if strings.HasPrefix(name, "invalid/") {
+			continue
+		}
+		b := openDir(t, fixture.Dir(t))
+		for _, want := range fixture.Channels {
+			c, _ := b.Channel(want.Index)
+			e, ok := c.(*EventChannel)
+			if !ok {
+				continue
+			}
+			var wantFirst, wantLast int64
+			if n := len(want.Events); n > 0 {
+				wantFirst, wantLast = want.Events[0], want.Events[n-1]
+			}
+			first, last, err := e.TimeRangeUs(context.Background())
+			if err != nil || first != wantFirst || last != wantLast {
+				t.Errorf("%s channel %d: TimeRangeUs() = %d, %d, %v, want "+
+					"%d, %d", name, want.Index, first, last, err, wantFirst,
+					wantLast)
+			}
+		}
+	}
+}
+
+func TestTimeRangeMatchesParity(t *testing.T) {
+	eachParityEvent(t, func(t *testing.T, e *EventChannel,
+		want *testutil.ParityChannel) {
+		var whole *testutil.ParityCase
+		for _, tc := range want.Cases {
+			if tc.ID == "events/whole" {
+				whole = tc
+			}
+		}
+		if whole == nil || whole.Len != e.NumEvents {
+			t.Fatalf("golden has no case that reads all %d events",
+				e.NumEvents)
+		}
+		times := testutil.Column[int64](t, whole, "time_us", false)
+		if tail := testutil.Column[int64](t, whole, "time_us",
+			true); len(tail) > 0 {
+			times = append(times, tail...)
+		}
+		var wantFirst, wantLast int64
+		if len(times) > 0 {
+			wantFirst, wantLast = times[0], times[len(times)-1]
+		}
+		first, last, err := e.TimeRangeUs(context.Background())
+		if err != nil || first != wantFirst || last != wantLast {
+			t.Errorf("TimeRangeUs() = %d, %d, %v, want %d, %d", first, last,
+				err, wantFirst, wantLast)
+		}
+	})
+}
+
+func TestTimeRangeOfAnEmptyChannel(t *testing.T) {
+	e := eventChannelOf(t, testutil.Testdata(t)+"/conformance/events_empty")
+	first, last, err := e.TimeRangeUs(context.Background())
+	if first != 0 || last != 0 || err != nil {
+		t.Errorf("TimeRangeUs() = %d, %d, %v, want 0, 0, nil", first, last,
+			err)
+	}
+}
+
+func TestTimeRangeReadsTwoChunksOnce(t *testing.T) {
+	for _, opts := range []*Options{nil, {CacheBytes: -1}} {
+		counting := testutil.NewCountingStore(
+			testutil.CopyDir(t, testutil.Testdata(t)+"/sample.zarr"))
+		b, err := Open(context.Background(), counting, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, index := range []int{4, 5} {
+			c, _ := b.Channel(index)
+			e := c.(*EventChannel)
+			prefix := strconv.Itoa(index) + "/events/"
+			counting.Reset()
+			if _, _, err := e.TimeRangeUs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			chunkReads := 0
+			for _, r := range counting.Requests() {
+				if !strings.HasPrefix(r.Key, prefix) {
+					t.Errorf("channel %d: TimeRangeUs() sent %v", index, r)
+				}
+				if r.Method != "GetSuffix" {
+					chunkReads++
+				}
+			}
+			if chunkReads < 1 || chunkReads > 2 {
+				t.Errorf("channel %d: TimeRangeUs() read %d chunks, want 1 "+
+					"or 2: %v", index, chunkReads, counting.Requests())
+			}
+			counting.Reset()
+			if _, _, err := e.TimeRangeUs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if counting.Len() != 0 {
+				t.Errorf("channel %d: a repeated TimeRangeUs() sent %v",
+					index, counting.Requests())
+			}
+		}
+	}
+}
+
+func TestTimeRangeHonorsContext(t *testing.T) {
+	e := eventChannelOf(t,
+		testutil.Testdata(t)+"/conformance/events_all_columns")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := e.TimeRangeUs(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("TimeRangeUs() error = %v, want context.Canceled", err)
+	}
+	if e.timeRange.Load() != nil {
+		t.Error("a canceled TimeRangeUs() cached a time range")
+	}
+	if _, _, err := e.TimeRangeUs(context.Background()); err != nil {
+		t.Errorf("TimeRangeUs() after a canceled call: %v", err)
 	}
 }
