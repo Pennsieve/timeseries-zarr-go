@@ -14,7 +14,8 @@ import (
 
 // FileStore reads objects from files below a directory. A key maps to
 // the file at the same slash-separated path below the directory on
-// every operating system.
+// every operating system. Every method rejects a key that is absolute,
+// holds a ".." element, or holds a backslash.
 type FileStore struct {
 	dir string
 }
@@ -39,8 +40,7 @@ func (s *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
 	return data, nil
 }
 
-// GetRange implements [Store]. It rejects keys that are absolute, hold
-// a ".." element, or hold a backslash.
+// GetRange implements [Store].
 func (s *FileStore) GetRange(
 	ctx context.Context, key string, off, n int64,
 ) ([]byte, error) {
