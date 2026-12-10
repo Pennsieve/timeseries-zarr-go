@@ -659,6 +659,35 @@ func TestEventReadReportsInvalidData(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name string
+		edit func(d *eventData)
+		want string
+	}{
+		{"text", func(d *eventData) { d.text[2] = []byte{0xff} },
+			"event 2 text is not valid UTF-8"},
+		{"channel bit", func(d *eventData) {
+			d.channels[3] = []byte{0, 0b100}
+		}, "event 3 sets channel bit 10"},
+	} {
+		t.Run("bad "+tc.name+" after dropped events", func(t *testing.T) {
+			d := base()
+			long := int64(100)
+			d.durations = []int64{0, 0, 0, 0}
+			d.maxDuration = &long
+			tc.edit(&d)
+			e := openEvents(t, eventBundle(t, d), nil)
+			var got error
+			for _, err := range e.Read(context.Background(), 15, 100, nil) {
+				if err != nil {
+					got = err
+				}
+			}
+			if got == nil || !strings.Contains(got.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", got, tc.want)
+			}
+		})
+	}
 	t.Run("bad row outside the window", func(t *testing.T) {
 		d := base()
 		d.text[0] = []byte{0xff}
@@ -1034,6 +1063,20 @@ func TestEventReadConcurrently(t *testing.T) {
 	for range 6 {
 		if got := <-done; len(got) != 24 {
 			t.Errorf("read %d events, want 24", len(got))
+		}
+	}
+}
+
+func TestEventIndexer(t *testing.T) {
+	keep := []bool{false, true, false, false, true, true}
+	for i, want := range []int64{101, 104, 105} {
+		if got := eventIndexer(100, keep)(i); got != want {
+			t.Errorf("kept event %d has index %d, want %d", i, got, want)
+		}
+	}
+	for i := range 4 {
+		if got := eventIndexer(100, nil)(i); got != int64(100+i) {
+			t.Errorf("event %d without keep has index %d", i, got)
 		}
 	}
 }

@@ -535,7 +535,6 @@ func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
 			keep = keptIntervals(times, durations, startUs)
 		}
 	}
-	indices := keptIndices(from, to, keep)
 	batch := EventBatch{
 		TimesUs:     selectRows(times, 1, keep),
 		DurationsUs: selectRows(durations, 1, keep),
@@ -563,7 +562,7 @@ func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
 			return EventBatch{}, err
 		}
 		batch.Text, err = decodeText(where, selectRows(rows, e.TextWidth,
-			keep), e.TextWidth, indices)
+			keep), e.TextWidth, len(batch.TimesUs), eventIndexer(from, keep))
 		if err != nil {
 			return EventBatch{}, err
 		}
@@ -575,7 +574,8 @@ func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
 		}
 		width := int(e.channels.Metadata().Shape[1])
 		batch.Channels, err = decodeChannels(where, selectRows(rows, width,
-			keep), width, e.channelCount, indices)
+			keep), width, e.channelCount, len(batch.TimesUs),
+			eventIndexer(from, keep))
 		if err != nil {
 			return EventBatch{}, err
 		}
@@ -604,16 +604,25 @@ func keptIntervals(times, durations []int64, startUs int64) []bool {
 	return keep
 }
 
-// keptIndices returns the index of each event in [from, to) that keep
-// marks, or of every event when keep is nil.
-func keptIndices(from, to int64, keep []bool) []int64 {
-	var out []int64
-	for i := from; i < to; i++ {
-		if keep == nil || keep[i-from] {
-			out = append(out, i)
+// eventIndexer returns a function that maps the position of a kept event
+// to its index in the channel. The events start at from, and keep marks
+// those that stay, or is nil when every event stays. The function scans
+// keep, so it is for error messages.
+func eventIndexer(from int64, keep []bool) func(i int) int64 {
+	return func(i int) int64 {
+		if keep == nil {
+			return from + int64(i)
 		}
+		for j, k := range keep {
+			if k {
+				if i == 0 {
+					return from + int64(j)
+				}
+				i--
+			}
+		}
+		return from + int64(len(keep))
 	}
-	return out
 }
 
 // selectRows returns the rows of a row-major array that keep marks, or all
@@ -653,17 +662,17 @@ func (e *EventChannel) checkLabels(where string, labels []int64) ([]uint16,
 
 // decodeText decodes rows of zero-padded UTF-8. The text of a row ends at
 // its first zero byte.
-func decodeText(where string, rows []byte, width int,
-	indices []int64) ([]string, error) {
-	out := make([]string, len(indices))
-	for i, index := range indices {
+func decodeText(where string, rows []byte, width, n int,
+	index func(i int) int64) ([]string, error) {
+	out := make([]string, n)
+	for i := range out {
 		row := rows[i*width : (i+1)*width]
 		if end := bytes.IndexByte(row, 0); end >= 0 {
 			row = row[:end]
 		}
 		if !utf8.Valid(row) {
 			return nil, invalidf("%s: event %d text is not valid UTF-8 at "+
-				"byte %d", where, index, invalidOffset(row))
+				"byte %d", where, index(i), invalidOffset(row))
 		}
 		out[i] = string(row)
 	}
@@ -685,10 +694,10 @@ func invalidOffset(s []byte) int {
 
 // decodeChannels decodes rows of channel bitmasks. Bit k mod 8 of byte
 // k/8, least significant bit first, names channel k.
-func decodeChannels(where string, rows []byte, width, channelCount int,
-	indices []int64) ([][]int, error) {
-	out := make([][]int, len(indices))
-	for i, index := range indices {
+func decodeChannels(where string, rows []byte, width, channelCount,
+	n int, index func(i int) int64) ([][]int, error) {
+	out := make([][]int, n)
+	for i := range out {
 		names := []int{}
 		for j, b := range rows[i*width : (i+1)*width] {
 			for bit := range 8 {
@@ -698,8 +707,8 @@ func decodeChannels(where string, rows []byte, width, channelCount int,
 				k := 8*j + bit
 				if k >= channelCount {
 					return nil, invalidf("%s: event %d sets channel bit "+
-						"%d, and the bundle has %d channels", where, index,
-						k, channelCount)
+						"%d, and the bundle has %d channels", where,
+						index(i), k, channelCount)
 				}
 				names = append(names, k)
 			}
