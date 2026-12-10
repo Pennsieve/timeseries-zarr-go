@@ -295,8 +295,8 @@ func (d *directDecoder[T]) decodeParallel(workers int) error {
 // workersFor returns the number of goroutines that decode n chunks that
 // hold storedBytes bytes together. It is 1 for chunks that are not
 // compressed, and when the work is too small to split. The work is the
-// larger of the stored bytes and a sixteenth of the decoded bytes, because
-// a chunk that compresses well still costs time to expand.
+// larger of the stored bytes and a sixteenth of the decoded bytes. A chunk
+// that compresses well still costs time to expand.
 func (m *ArrayMetadata) workersFor(n int, storedBytes int64) int {
 	if !m.Zstd {
 		return 1
