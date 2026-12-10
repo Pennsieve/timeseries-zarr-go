@@ -540,12 +540,8 @@ func (e *EventChannel) readBatch(ctx context.Context, startUs int64, from,
 		DurationsUs: selectRows(durations, 1, keep),
 	}
 	if e.labels != nil {
-		labels, err := readIntegers(ctx, e.labels, from, to)
-		if err != nil {
-			return EventBatch{}, err
-		}
-		if batch.Labels, err = e.checkLabels(where, selectRows(labels, 1,
-			keep)); err != nil {
+		if batch.Labels, err = e.readLabels(ctx, where, from, to,
+			keep); err != nil {
 			return EventBatch{}, err
 		}
 	}
@@ -640,24 +636,65 @@ func selectRows[T any](rows []T, width int, keep []bool) []T {
 	return out
 }
 
+// readLabels reads the labels of events [from, to) that keep marks, or of
+// all of them when keep is nil, and checks their range.
+func (e *EventChannel) readLabels(ctx context.Context, where string, from,
+	to int64, keep []bool) ([]uint16, error) {
+	if e.labels.Metadata().DType != zarr.Uint16 {
+		labels, err := readIntegers(ctx, e.labels, from, to)
+		if err != nil {
+			return nil, err
+		}
+		return e.checkLabels(where, selectRows(labels, 1, keep))
+	}
+	n, err := arrayElements(e.labels, from, to)
+	if err != nil {
+		return nil, err
+	}
+	labels := make([]uint16, n)
+	if err := zarr.ReadRows(ctx, e.labels, from, to, labels); err != nil {
+		return nil, nodeError(e.labels.Path(), err)
+	}
+	labels = selectRows(labels, 1, keep)
+	if e.LabelNames != nil {
+		limit := int64(len(e.LabelNames))
+		for _, v := range labels {
+			if int64(v) >= limit {
+				return nil, e.labelRangeError(where, int64(v))
+			}
+		}
+	}
+	return labels, nil
+}
+
 // checkLabels converts labels to uint16 and checks their range.
 func (e *EventChannel) checkLabels(where string, labels []int64) ([]uint16,
 	error) {
+	limit := int64(math.MaxUint16) + 1
+	if e.LabelNames != nil {
+		limit = int64(len(e.LabelNames))
+	}
+	out := make([]uint16, len(labels))
+	for i, v := range labels {
+		if v < 0 || v >= limit {
+			return nil, e.labelRangeError(where, v)
+		}
+		out[i] = uint16(v)
+	}
+	return out, nil
+}
+
+// labelRangeError reports a label outside the range that the channel
+// allows.
+func (e *EventChannel) labelRangeError(where string, label int64) error {
 	limit := int64(math.MaxUint16) + 1
 	phrase := ""
 	if e.LabelNames != nil {
 		limit = int64(len(e.LabelNames))
 		phrase = ", the length of label_names"
 	}
-	out := make([]uint16, len(labels))
-	for i, v := range labels {
-		if v < 0 || v >= limit {
-			return nil, invalidf("%s: labels must be at least 0 and below "+
-				"%d%s, got %d", where, limit, phrase, v)
-		}
-		out[i] = uint16(v)
-	}
-	return out, nil
+	return invalidf("%s: labels must be at least 0 and below %d%s, got %d",
+		where, limit, phrase, label)
 }
 
 // decodeText decodes rows of zero-padded UTF-8. The text of a row ends at
