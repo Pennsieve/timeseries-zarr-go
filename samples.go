@@ -14,9 +14,9 @@ const DefaultMaxSamples = 1 << 20
 
 // Samples is a stretch of consecutive raw samples of a continuous channel.
 //
-// Sample First+k is Values[k]. Its time in microseconds is
-// OriginUs + ((First+k-OriginIndex)*1e6)/RateHz. TimeUs computes it. NaN
-// marks a sample that holds no value.
+// Sample First+k is Values[k]. TimeUs returns its time, counted from the
+// sample at OriginIndex, which is at OriginUs, at RateHz. NaN marks a
+// sample that holds no value.
 type Samples struct {
 	// First is the index of Values[0] among the samples of the channel.
 	First int64
