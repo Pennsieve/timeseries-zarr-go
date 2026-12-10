@@ -20,7 +20,12 @@ const (
 	warmCacheBytes = 1 << 30
 
 	microsPerSecond = 1_000_000
-	runChannel      = 3
+
+	// scanStepUs is the distance between the windows of a scan. It is
+	// prime, so the windows do not fall on a grid.
+	scanStepUs = 7_919_000
+
+	runChannel = 3
 )
 
 // benchSink keeps the work of a benchmark from being optimized away.
@@ -254,16 +259,27 @@ func BenchmarkReadEvents(b *testing.B) {
 		mid := first + (last-first)/2
 		windows := []window{
 			{"1s", mid, mid + microsPerSecond},
+			{"1s-scan", first, first + microsPerSecond},
 			{"whole", math.MinInt64, math.MaxInt64},
 		}
 		for _, w := range windows {
 			b.Run(w.name, func(b *testing.B) {
+				// A scan moves its window on at each read, so successive
+				// reads search different places of the channel.
+				scan, reads := w.name == "1s-scan", int64(0)
 				// An event holds a time and a label.
 				benchModes(b, dir, "events/s", 10, func(ctx context.Context,
 					bundle *tszarr.Bundle) (int64, error) {
 					e := bundle.Events()[0]
+					startUs, endUs := w.startUs, w.end
+					if scan {
+						reads++
+						span := last - first - microsPerSecond
+						startUs = first + reads*scanStepUs%span
+						endUs = startUs + microsPerSecond
+					}
 					var n int64
-					for batch, err := range e.Read(ctx, w.startUs, w.end,
+					for batch, err := range e.Read(ctx, startUs, endUs,
 						nil) {
 						if err != nil {
 							return 0, err
