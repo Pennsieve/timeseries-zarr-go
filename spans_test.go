@@ -34,6 +34,49 @@ func TestSpansMatchParity(t *testing.T) {
 	})
 }
 
+// TestSpansOfRawSamplesUseCounts checks that a raw read that the counts of
+// the finest level guide finds the spans that a read of every sample finds.
+func TestSpansOfRawSamplesUseCounts(t *testing.T) {
+	ctx := context.Background()
+	eachParityChannel(t, func(t *testing.T, c *ContinuousChannel,
+		want *testutil.ParityChannel) {
+		if len(c.levels) == 0 || c.levels[0].count == nil {
+			t.Skip("the channel has no counts")
+		}
+		end, err := c.EndUs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		length := end - c.OffsetUs
+		var windows [][2]int64
+		for i := range int64(12) {
+			start := c.OffsetUs + i*length/12 + 37*i
+			for _, width := range []int64{1500, length / 5, length} {
+				windows = append(windows, [2]int64{start, start + width})
+			}
+		}
+		levels := c.levels
+		for _, w := range windows {
+			for _, gap := range []int64{0, 5000} {
+				guided, err := c.Spans(ctx, w[0], w[1], 0, gap)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.levels = nil
+				plain, err := c.Spans(ctx, w[0], w[1], 0, gap)
+				c.levels = levels
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(guided, plain) {
+					t.Fatalf("window %v gap %d: guided %v, plain %v", w,
+						gap, guided, plain)
+				}
+			}
+		}
+	})
+}
+
 // spansOf returns the spans of a channel for the whole window.
 func spansOf(t *testing.T, c *ContinuousChannel, level int,
 	gapUs int64) []Span {
@@ -253,8 +296,17 @@ func TestSpansReportsErrors(t *testing.T) {
 		}
 	})
 	t.Run("store failure", func(t *testing.T) {
-		s := &selective{Store: fixtureStore(t, "continuous_dropout"),
+		s := &selective{Store: syntheticStore(t, ramp(300), 100),
 			fail: map[string]error{"0/raw/c/0": store.ErrForbidden}}
+		c := openSynthetic(t, s, nil)
+		if _, err := c.Spans(context.Background(), windowStart, windowEnd,
+			0, 0); !errors.Is(err, store.ErrForbidden) {
+			t.Errorf("error = %v, want store.ErrForbidden", err)
+		}
+	})
+	t.Run("store failure on the counts of a raw read", func(t *testing.T) {
+		s := &selective{Store: fixtureStore(t, "continuous_dropout"),
+			fail: map[string]error{"0/1/count/c/0": store.ErrForbidden}}
 		c := openSynthetic(t, s, nil)
 		if _, err := c.Spans(context.Background(), windowStart, windowEnd,
 			0, 0); !errors.Is(err, store.ErrForbidden) {

@@ -3,7 +3,6 @@ package tszarr
 import (
 	"context"
 	"fmt"
-	"math"
 	"math/big"
 	"sort"
 
@@ -31,7 +30,9 @@ type spanSource struct {
 // holds data when its count is above 0, or when a minmax value is finite
 // on a level without a count.
 //
-// Level 0 reads the raw samples, level 1 and above read that level, and
+// Level 0 reads the raw samples. When level 1 has a count member, a raw
+// read reads only the samples of the bins whose count is neither 0 nor the
+// number of samples in the bin. A level from 1 reads that level, and
 // CoarsestLevel reads the coarsest level. Each span runs from the floor of
 // the start of its first entry to the ceiling of the end of its last
 // entry, in whole microseconds. It stays inside the window and inside the
@@ -108,37 +109,84 @@ func (c *ContinuousChannel) Spans(ctx context.Context, startUs, endUs int64,
 	if failure != nil {
 		return nil, failure
 	}
-	b.finish(stop)
+	b.finish()
 	return b.spans, nil
 }
 
-// populated marks which entries from first on hold data.
+// holdRun is the half-open range [from, to) of consecutive entries that
+// hold data.
+type holdRun struct {
+	from, to int64
+}
+
+// populated lists the runs of entries that hold data, in ascending order.
 type populated struct {
-	first int64
-	holds []bool
+	runs []holdRun
+}
+
+// runScanner collects the runs of entries that hold data from a scan in
+// ascending order of index.
+type runScanner struct {
+	runs []holdRun
+	open bool
+	from int64
+}
+
+// step records whether the entry at index holds data.
+func (s *runScanner) step(index int64, holds bool) {
+	if holds == s.open {
+		return
+	}
+	if holds {
+		s.from, s.open = index, true
+		return
+	}
+	s.runs = append(s.runs, holdRun{s.from, index})
+	s.open = false
+}
+
+// finish ends the scan before the entry at index.
+func (s *runScanner) finish(index int64) populated {
+	s.step(index, false)
+	return populated{s.runs}
+}
+
+// mark records that every entry in [from, to) holds data. The scan must
+// not be inside a run that step opened.
+func (s *runScanner) mark(from, to int64) {
+	if from >= to {
+		return
+	}
+	if n := len(s.runs); n > 0 && s.runs[n-1].to == from {
+		s.runs[n-1].to = to
+		return
+	}
+	s.runs = append(s.runs, holdRun{from, to})
 }
 
 // readPopulated marks the entries [first, stop) of a level, or of the raw
 // samples when l is nil.
 func (c *ContinuousChannel) readPopulated(ctx context.Context, l *Level,
 	first, stop int64) (populated, error) {
-	out := populated{first: first, holds: make([]bool, stop-first)}
+	var scan runScanner
 	switch {
 	case l == nil:
-		values, err := readFloats(ctx, c.raw, first, stop)
-		if err != nil {
-			return populated{}, err
-		}
-		for i, v := range values {
-			out.holds[i] = isFinite(v)
-		}
+		return c.readPopulatedRaw(ctx, first, stop)
 	case l.count != nil:
 		counts, err := readCounts(ctx, l.count, first, stop)
 		if err != nil {
 			return populated{}, err
 		}
-		for i, n := range counts {
-			out.holds[i] = n > 0
+		for i := 0; i < len(counts); {
+			for i < len(counts) && counts[i] == 0 {
+				i++
+			}
+			j := i
+			for j < len(counts) && counts[j] > 0 {
+				j++
+			}
+			scan.mark(first+int64(i), first+int64(j))
+			i = j
 		}
 	default:
 		pairs := make([]float32, 2*(stop-first))
@@ -146,16 +194,124 @@ func (c *ContinuousChannel) readPopulated(ctx context.Context, l *Level,
 			pairs); err != nil {
 			return populated{}, nodeError(l.minmax.Path(), err)
 		}
-		for i := range out.holds {
-			out.holds[i] = isFinite(pairs[2*i]) || isFinite(pairs[2*i+1])
+		for i := range stop - first {
+			scan.step(first+i, isFinite(pairs[2*i]) ||
+				isFinite(pairs[2*i+1]))
 		}
 	}
-	return out, nil
+	return scan.finish(stop), nil
+}
+
+// readPopulatedRaw marks the raw samples [first, stop). When the finest
+// level has counts, it reads only the samples of the bins whose count is
+// neither 0 nor the number of samples in the bin, because the count is the
+// number of finite samples in the bin.
+func (c *ContinuousChannel) readPopulatedRaw(ctx context.Context, first,
+	stop int64) (populated, error) {
+	var scan runScanner
+	if len(c.levels) == 0 || c.levels[0].count == nil {
+		if err := c.scanRaw(ctx, &scan, first, stop); err != nil {
+			return populated{}, err
+		}
+		return scan.finish(stop), nil
+	}
+	l := &c.levels[0]
+	width := l.SamplesPerBin
+	firstBin, endBin := first/width, (stop+width-1)/width
+	counts, err := readCounts(ctx, l.count, firstBin, endBin)
+	if err != nil {
+		return populated{}, err
+	}
+	// Bins that mix finite and other samples are read in groups. Two
+	// bins less than a chunk apart share the chunks of one read.
+	gap := c.raw.Metadata().ChunkRows()
+	var mixedFrom, mixedTo int64
+	flush := func() error {
+		if mixedFrom >= mixedTo {
+			return nil
+		}
+		err := c.scanRaw(ctx, &scan, mixedFrom, mixedTo)
+		mixedFrom, mixedTo = 0, 0
+		return err
+	}
+	// Every bin but the last holds width samples. The last holds the rest.
+	lastBin := l.Bins - 1
+	lastWidth := c.NumSamples - lastBin*width
+	kind := func(i int) int {
+		n := counts[i]
+		switch {
+		case n == 0:
+			return 0
+		case int64(n) == width && firstBin+int64(i) != lastBin,
+			int64(n) == lastWidth && firstBin+int64(i) == lastBin:
+			return 1
+		}
+		return 2
+	}
+	for i := 0; i < len(counts); {
+		k := kind(i)
+		j := i + 1
+		switch k {
+		case 0:
+			for j < len(counts) && counts[j] == 0 {
+				j++
+			}
+		case 1:
+			for j < len(counts) && int64(counts[j]) == width &&
+				firstBin+int64(j) != lastBin {
+				j++
+			}
+			if j < len(counts) && kind(j) == 1 {
+				j++
+			}
+		default:
+			for j < len(counts) && kind(j) == 2 {
+				j++
+			}
+		}
+		lo := max(first, (firstBin+int64(i))*width)
+		hi := min(stop, (firstBin+int64(j))*width)
+		switch k {
+		case 1:
+			if err := flush(); err != nil {
+				return populated{}, err
+			}
+			scan.mark(lo, hi)
+		case 2:
+			if mixedTo > mixedFrom && lo-mixedTo < gap {
+				mixedTo = hi
+			} else {
+				if err := flush(); err != nil {
+					return populated{}, err
+				}
+				mixedFrom, mixedTo = lo, hi
+			}
+		}
+		i = j
+	}
+	if err := flush(); err != nil {
+		return populated{}, err
+	}
+	return scan.finish(stop), nil
+}
+
+// scanRaw reads the raw samples [first, stop) and records the finite ones.
+func (c *ContinuousChannel) scanRaw(ctx context.Context, scan *runScanner,
+	first, stop int64) error {
+	values, err := readFloats(ctx, c.raw, first, stop)
+	if err != nil {
+		return err
+	}
+	for i, v := range values {
+		scan.step(first+int64(i), isFinite(v))
+	}
+	scan.step(stop, false)
+	return nil
 }
 
 // isFinite reports whether v is neither NaN nor infinite.
 func isFinite(v float32) bool {
-	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+	return v-v == 0
 }
 
 // spanBuilder turns the populated entries of consecutive batches into
@@ -169,28 +325,29 @@ type spanBuilder struct {
 
 	inRun    bool
 	runStart int64
+	runEnd   int64
 	spans    []Span
 }
 
 // add consumes the next batch of entries.
 func (b *spanBuilder) add(p populated) {
-	for i, holds := range p.holds {
-		index := p.first + int64(i)
-		switch {
-		case holds && !b.inRun:
-			b.inRun, b.runStart = true, index
-		case !holds && b.inRun:
-			b.inRun = false
-			b.emit(b.runStart, index)
+	for _, r := range p.runs {
+		if b.inRun && r.from == b.runEnd {
+			b.runEnd = r.to
+			continue
 		}
+		if b.inRun {
+			b.emit(b.runStart, b.runEnd)
+		}
+		b.inRun, b.runStart, b.runEnd = true, r.from, r.to
 	}
 }
 
-// finish ends the run that reaches the last entry, which is stop-1.
-func (b *spanBuilder) finish(stop int64) {
+// finish ends the run that reaches the last entry.
+func (b *spanBuilder) finish() {
 	if b.inRun {
 		b.inRun = false
-		b.emit(b.runStart, stop)
+		b.emit(b.runStart, b.runEnd)
 	}
 }
 

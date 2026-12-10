@@ -487,7 +487,9 @@ time ranges of the window that hold data, in time order, as `Span` values
 with a half-open `[StartUs, EndUs)`. It returns nil when nothing holds data.
 
 - Level 0 reads the raw samples, and a raw sample holds data when it is
-  finite. A level from 1 reads that level, and `tszarr.CoarsestLevel` (-1)
+  finite. When level 1 has a count member, a raw read takes the bins whose
+  count is 0 or the number of samples in the bin from the counts, and reads
+  the samples of the other bins. A level from 1 reads that level, and `tszarr.CoarsestLevel` (-1)
   reads the coarsest level. A channel without levels uses its raw samples
   for `CoarsestLevel`.
 - A bin holds data when its count is above 0. A level without a count member
