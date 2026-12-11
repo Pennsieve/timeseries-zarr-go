@@ -17,7 +17,7 @@ version fails with `ErrUnsupportedVersion`.
 
 ## Install
 
-The module needs Go 1.24 or later.
+The module needs Go 1.25 or later.
 
     go get github.com/pennsieve/timeseries-zarr-go
 
